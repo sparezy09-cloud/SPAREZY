@@ -3,6 +3,7 @@ import { Brand, User, UserRole, isOwnerOrAdmin } from '../types';
 import { db, egressTracker } from '../dbStore';
 import { Shield, ShieldAlert, Plus, CheckCircle, ShieldCheck, Mail, LogIn, Sparkles, X, Database, Activity, RefreshCw, Zap, Gauge, ArrowDownCircle, HardDrive, Trash2, CheckCircle2, History, Wrench, Copy } from 'lucide-react';
 import { SupabasePermissionsFixModal, SUPABASE_FIX_SQL } from './SupabasePermissionsFixModal';
+import StockReconciliationPanel from './StockReconciliationPanel';
 
 interface SettingsModuleProps {
   brand: Brand;
@@ -817,6 +818,15 @@ export default function SettingsModule({ brand, user }: SettingsModuleProps) {
           </div>
         </div>
       </div>
+
+      {/* OWNER-ONLY STOCK RECONCILIATION & HISTORICAL SALES RECOVERY */}
+      {String(user.role || '').trim().toLowerCase() === 'owner' && (
+        <StockReconciliationPanel
+          activeBrand={brand}
+          user={user}
+          onNotice={triggerToast}
+        />
+      )}
 
       {/* NEW USER MODAL PANEL */}
       {isNewUserModalOpen && (
