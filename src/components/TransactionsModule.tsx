@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect, Fragment } from 'react';
 import { Brand, User, UserRole, TransactionLog, Sale, Purchase, ReturnRecord, SaleItem, PurchaseItem, isOwnerOrAdmin } from '../types';
 import { db } from '../dbStore';
+import { extractStockChangesFromLog, StockCountTransition } from '../lib/inventorySyncHelpers';
 import { 
   Terminal, ShieldAlert, Eye, EyeOff, Search, Filter, Download, 
   RefreshCw, ArrowUpRight, ArrowDownRight, ShoppingBag, FileText, 
@@ -54,6 +55,7 @@ export default function TransactionsModule({ brand, user }: TransactionsModulePr
   // Reactive state from dbStore
   const [usersList, setUsersList] = useState<User[]>(() => db.getUsers());
   const [logsList, setLogsList] = useState<TransactionLog[]>(() => db.getLogs());
+  const [dbSyncVersion, setDbSyncVersion] = useState(0);
 
   // Load all brands data when owner opens this tab
   useEffect(() => {
@@ -71,6 +73,7 @@ export default function TransactionsModule({ brand, user }: TransactionsModulePr
       if (mounted) {
         setUsersList(db.getUsers());
         setLogsList(db.getLogs());
+        setDbSyncVersion(v => v + 1);
       }
     });
 
@@ -121,6 +124,11 @@ export default function TransactionsModule({ brand, user }: TransactionsModulePr
     }
     return 'Manager';
   };
+
+  const stockTransitionsByBrand = useMemo<Record<Brand, Map<string, StockCountTransition>>>(() => ({
+    Hyundai: db.getStockTransitionMap('Hyundai'),
+    Mahindra: db.getStockTransitionMap('Mahindra'),
+  }), [dbSyncVersion, logsList]);
 
   // Aggregated Unified Transactions List across Hyundai, Mahindra, and Global Logs
   const allTransactions = useMemo<UnifiedTransaction[]>(() => {
@@ -252,7 +260,7 @@ export default function TransactionsModule({ brand, user }: TransactionsModulePr
     // Sort strictly chronological, newest first
     list.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
     return list;
-  }, [brand, logsList, userMap, usersList]);
+  }, [brand, logsList, userMap, usersList, dbSyncVersion]);
 
   // Distinct Operators List for filter dropdown
   const distinctOperators = useMemo(() => {
@@ -838,6 +846,7 @@ export default function TransactionsModule({ brand, user }: TransactionsModulePr
                 <th className="p-3 font-black">Type &amp; Reference</th>
                 <th className="p-3 font-black">Staff Operator</th>
                 <th className="p-3 font-black">Party / Description</th>
+                <th className="p-3 font-black text-center">Stock Count (Past → Updated)</th>
                 <th className="p-3 font-black text-right">Financial Valuation</th>
                 <th className="p-3 pr-4 font-black text-center">Inspect</th>
               </tr>
@@ -845,6 +854,138 @@ export default function TransactionsModule({ brand, user }: TransactionsModulePr
             <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
               {filteredTransactions.map((tx) => {
                 const isManager = tx.operatorRole === 'Manager';
+                const brandMap = stockTransitionsByBrand[tx.brand];
+                let stockBadgeNode: React.ReactNode = <span className="text-slate-300 text-[10px]">—</span>;
+
+                if (tx.type === 'Sale' && tx.details.saleItems && tx.details.saleItems.length > 0) {
+                  const items = tx.details.saleItems;
+                  if (items.length === 1) {
+                    const tr =
+                      brandMap.get(`sale:${items[0].id}`) ||
+                      brandMap.get(`sale:${items[0].sale_id}:${(items[0].part_no || '').trim().toLowerCase()}`);
+                    if (tr) {
+                      stockBadgeNode = (
+                        <span className="inline-flex items-center gap-1 font-mono text-[10px]">
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">{tr.pastCount}</span>
+                          <span className="text-slate-400">→</span>
+                          <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-bold">{tr.updatedCount}</span>
+                        </span>
+                      );
+                    }
+                  } else {
+                    const totals = items.reduce(
+                      (acc, it) => {
+                        const tr =
+                          brandMap.get(`sale:${it.id}`) ||
+                          brandMap.get(`sale:${it.sale_id}:${(it.part_no || '').trim().toLowerCase()}`);
+                        if (tr) {
+                          acc.past += tr.pastCount;
+                          acc.updated += tr.updatedCount;
+                          acc.matched += 1;
+                        }
+                        return acc;
+                      },
+                      { past: 0, updated: 0, matched: 0 }
+                    );
+                    if (totals.matched > 0) {
+                      stockBadgeNode = (
+                        <div className="inline-flex flex-col items-center">
+                          <span className="inline-flex items-center gap-1 font-mono text-[10px]">
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">{totals.past}</span>
+                            <span className="text-slate-400">→</span>
+                            <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-bold">{totals.updated}</span>
+                          </span>
+                          <span className="text-[9px] text-slate-400 mt-0.5">{items.length} parts total</span>
+                        </div>
+                      );
+                    }
+                  }
+                } else if (tx.type === 'Purchase' && tx.details.purchaseItems && tx.details.purchaseItems.length > 0) {
+                  const items = tx.details.purchaseItems;
+                  if (items.length === 1) {
+                    const tr =
+                      brandMap.get(`purchase:${items[0].id}`) ||
+                      brandMap.get(`purchase:${items[0].purchase_id}:${(items[0].part_no || '').trim().toLowerCase()}`);
+                    if (tr) {
+                      stockBadgeNode = (
+                        <span className="inline-flex items-center gap-1 font-mono text-[10px]">
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">{tr.pastCount}</span>
+                          <span className="text-slate-400">→</span>
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold">{tr.updatedCount}</span>
+                        </span>
+                      );
+                    }
+                  } else {
+                    const totals = items.reduce(
+                      (acc, it) => {
+                        const tr =
+                          brandMap.get(`purchase:${it.id}`) ||
+                          brandMap.get(`purchase:${it.purchase_id}:${(it.part_no || '').trim().toLowerCase()}`);
+                        if (tr) {
+                          acc.past += tr.pastCount;
+                          acc.updated += tr.updatedCount;
+                          acc.matched += 1;
+                        }
+                        return acc;
+                      },
+                      { past: 0, updated: 0, matched: 0 }
+                    );
+                    if (totals.matched > 0) {
+                      stockBadgeNode = (
+                        <div className="inline-flex flex-col items-center">
+                          <span className="inline-flex items-center gap-1 font-mono text-[10px]">
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">{totals.past}</span>
+                            <span className="text-slate-400">→</span>
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold">{totals.updated}</span>
+                          </span>
+                          <span className="text-[9px] text-slate-400 mt-0.5">{items.length} parts total</span>
+                        </div>
+                      );
+                    }
+                  }
+                } else if (tx.type === 'Return' && tx.details.returnRecord) {
+                  const tr = brandMap.get(`return:${tx.details.returnRecord.id}`);
+                  if (tr) {
+                    stockBadgeNode = (
+                      <span className="inline-flex items-center gap-1 font-mono text-[10px]">
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">{tr.pastCount}</span>
+                        <span className="text-slate-400">→</span>
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold">{tr.updatedCount}</span>
+                      </span>
+                    );
+                  }
+                } else if (tx.details.log) {
+                  const logChanges = extractStockChangesFromLog(tx.details.log);
+                  if (logChanges.length === 1) {
+                    const ch = logChanges[0];
+                    const isInc = ch.updated_count > ch.past_count;
+                    const isDec = ch.updated_count < ch.past_count;
+                    stockBadgeNode = (
+                      <span className="inline-flex items-center gap-1 font-mono text-[10px]">
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">{ch.past_count}</span>
+                        <span className="text-slate-400">→</span>
+                        <span className={`px-1.5 py-0.5 rounded border font-bold ${
+                          isInc ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : isDec ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-slate-100 text-slate-700 border-slate-200'
+                        }`}>
+                          {ch.updated_count}
+                        </span>
+                      </span>
+                    );
+                  } else if (logChanges.length > 1) {
+                    const pastSum = logChanges.reduce((s, c) => s + c.past_count, 0);
+                    const updSum = logChanges.reduce((s, c) => s + c.updated_count, 0);
+                    stockBadgeNode = (
+                      <div className="inline-flex flex-col items-center">
+                        <span className="inline-flex items-center gap-1 font-mono text-[10px]">
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">{pastSum}</span>
+                          <span className="text-slate-400">→</span>
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold">{updSum}</span>
+                        </span>
+                        <span className="text-[9px] text-slate-400 mt-0.5">{logChanges.length} parts</span>
+                      </div>
+                    );
+                  }
+                }
 
                 return (
                   <tr key={tx.id} className="hover:bg-slate-50/80 transition-colors">
@@ -923,6 +1064,11 @@ export default function TransactionsModule({ brand, user }: TransactionsModulePr
                       </p>
                     </td>
 
+                    {/* Stock Count (Past -> Updated) */}
+                    <td className="p-3 text-center whitespace-nowrap">
+                      {stockBadgeNode}
+                    </td>
+
                     {/* Financial Amount */}
                     <td className="p-3 text-right whitespace-nowrap font-mono">
                       {tx.amount !== undefined ? (
@@ -962,7 +1108,7 @@ export default function TransactionsModule({ brand, user }: TransactionsModulePr
 
               {filteredTransactions.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="p-12 text-center text-slate-400 font-normal">
+                  <td colSpan={8} className="p-12 text-center text-slate-400 font-normal">
                     <div className="max-w-xs mx-auto space-y-2">
                       <div className="w-10 h-10 rounded-full bg-slate-100 flex items-center justify-center mx-auto text-slate-400">
                         <Search className="w-5 h-5" />
@@ -984,7 +1130,7 @@ export default function TransactionsModule({ brand, user }: TransactionsModulePr
       {/* DRILL-DOWN INSPECTION MODAL */}
       {inspectingTx && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-3xl max-w-2xl w-full border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+          <div className="bg-white rounded-3xl max-w-3xl w-full border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
             
             {/* Modal Header */}
             <div className="p-5 bg-slate-900 text-white flex items-center justify-between">
@@ -1083,21 +1229,35 @@ export default function TransactionsModule({ brand, user }: TransactionsModulePr
                           <tr>
                             <th className="p-2.5">Part #</th>
                             <th className="p-2.5">Part Name</th>
-                            <th className="p-2.5 text-right">Qty</th>
+                            <th className="p-2.5 text-center">Qty</th>
+                            <th className="p-2.5 text-center">Past Count</th>
+                            <th className="p-2.5 text-center">Updated Count</th>
                             <th className="p-2.5 text-right">Unit MRP</th>
                             <th className="p-2.5 text-right">Net Amount</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                          {inspectingTx.details.saleItems?.map((item, idx) => (
+                          {inspectingTx.details.saleItems?.map((item, idx) => {
+                            const brandMap = stockTransitionsByBrand[inspectingTx.brand];
+                            const tr =
+                              brandMap.get(`sale:${item.id}`) ||
+                              brandMap.get(`sale:${item.sale_id}:${(item.part_no || '').trim().toLowerCase()}`);
+                            return (
                             <tr key={item.id || idx}>
                               <td className="p-2.5 font-mono font-bold text-indigo-700">{item.part_no}</td>
                               <td className="p-2.5 text-slate-700">{item.part_name}</td>
-                              <td className="p-2.5 text-right font-bold">{item.quantity}</td>
+                              <td className="p-2.5 text-center font-bold text-rose-700 font-mono">-{item.quantity}</td>
+                              <td className="p-2.5 text-center font-mono text-slate-600">
+                                {tr ? <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200">{tr.pastCount}</span> : '—'}
+                              </td>
+                              <td className="p-2.5 text-center font-mono font-bold">
+                                {tr ? <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">{tr.updatedCount}</span> : '—'}
+                              </td>
                               <td className="p-2.5 text-right font-mono">₹{item.mrp?.toLocaleString('en-IN')}</td>
                               <td className="p-2.5 text-right font-mono font-bold text-slate-900">₹{item.final_amount?.toLocaleString('en-IN')}</td>
                             </tr>
-                          ))}
+                          );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -1136,21 +1296,33 @@ export default function TransactionsModule({ brand, user }: TransactionsModulePr
                           <tr>
                             <th className="p-2.5">Part #</th>
                             <th className="p-2.5">Part Name</th>
-                            <th className="p-2.5">HSN</th>
-                            <th className="p-2.5 text-right">Inward Qty</th>
+                            <th className="p-2.5 text-center">Inward Qty</th>
+                            <th className="p-2.5 text-center">Past Count</th>
+                            <th className="p-2.5 text-center">Updated Count</th>
                             <th className="p-2.5 text-right">Unit MRP</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                          {inspectingTx.details.purchaseItems?.map((pItem, idx) => (
+                          {inspectingTx.details.purchaseItems?.map((pItem, idx) => {
+                            const brandMap = stockTransitionsByBrand[inspectingTx.brand];
+                            const tr =
+                              brandMap.get(`purchase:${pItem.id}`) ||
+                              brandMap.get(`purchase:${pItem.purchase_id}:${(pItem.part_no || '').trim().toLowerCase()}`);
+                            return (
                             <tr key={pItem.id || idx}>
                               <td className="p-2.5 font-mono font-bold text-blue-700">{pItem.part_no}</td>
                               <td className="p-2.5 text-slate-700">{pItem.part_name}</td>
-                              <td className="p-2.5 font-mono text-slate-500">{pItem.hsn || '&mdash;'}</td>
-                              <td className="p-2.5 text-right font-bold text-slate-900">{pItem.quantity}</td>
+                              <td className="p-2.5 text-center font-bold text-emerald-700 font-mono">+{pItem.quantity}</td>
+                              <td className="p-2.5 text-center font-mono text-slate-600">
+                                {tr ? <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200">{tr.pastCount}</span> : '—'}
+                              </td>
+                              <td className="p-2.5 text-center font-mono font-bold">
+                                {tr ? <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">{tr.updatedCount}</span> : '—'}
+                              </td>
                               <td className="p-2.5 text-right font-mono">₹{pItem.mrp?.toLocaleString('en-IN')}</td>
                             </tr>
-                          ))}
+                          );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -1159,11 +1331,13 @@ export default function TransactionsModule({ brand, user }: TransactionsModulePr
               )}
 
               {/* RETURN INSPECTION VIEW */}
-              {inspectingTx.type === 'Return' && inspectingTx.details.returnRecord && (
+              {inspectingTx.type === 'Return' && inspectingTx.details.returnRecord && (() => {
+                const retTr = stockTransitionsByBrand[inspectingTx.brand].get(`return:${inspectingTx.details.returnRecord.id}`);
+                return (
                 <div className="space-y-4">
                   <div className="bg-rose-50/70 p-4 rounded-2xl border border-rose-200 space-y-2">
                     <span className="text-rose-800 font-bold uppercase text-[9px] block">Customer Return Details</span>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                       <div>
                         <span className="text-slate-400 text-[10px] block">Returned Part:</span>
                         <p className="font-mono font-bold text-rose-700">{inspectingTx.details.returnRecord.part_no}</p>
@@ -1171,7 +1345,15 @@ export default function TransactionsModule({ brand, user }: TransactionsModulePr
                       </div>
                       <div>
                         <span className="text-slate-400 text-[10px] block">Quantity Returned:</span>
-                        <p className="font-bold text-slate-900 text-sm">{inspectingTx.details.returnRecord.returned_quantity} units</p>
+                        <p className="font-bold text-emerald-700 font-mono text-sm">+{inspectingTx.details.returnRecord.returned_quantity} units</p>
+                      </div>
+                      <div>
+                        <span className="text-slate-400 text-[10px] block">Past Count:</span>
+                        <p className="font-bold text-slate-700 font-mono text-sm">{retTr ? retTr.pastCount.toLocaleString() : '—'}</p>
+                      </div>
+                      <div>
+                        <span className="text-slate-400 text-[10px] block">Updated Count:</span>
+                        <p className="font-bold text-emerald-700 font-mono text-sm">{retTr ? retTr.updatedCount.toLocaleString() : '—'}</p>
                       </div>
                       <div>
                         <span className="text-slate-400 text-[10px] block">Refund Amount:</span>
@@ -1180,15 +1362,45 @@ export default function TransactionsModule({ brand, user }: TransactionsModulePr
                     </div>
                   </div>
                 </div>
-              )}
+                );
+              })()}
 
               {/* SYSTEM ACTION OR BULK UPDATE DIFF VIEW */}
-              {inspectingTx.details.log && (
+              {inspectingTx.details.log && (() => {
+                const logStockChanges = extractStockChangesFromLog(inspectingTx.details.log);
+                return (
                 <div className="space-y-3">
                   <div className="bg-slate-100 p-3.5 rounded-xl text-slate-800">
                     <span className="text-slate-400 font-black uppercase text-[9px] block">Event Description</span>
                     <p className="font-semibold text-xs mt-0.5">{inspectingTx.details.log.description}</p>
                   </div>
+
+                  {logStockChanges.length > 0 && (
+                    <div className="border border-slate-200 rounded-xl overflow-hidden">
+                      <table className="w-full text-left text-[11px]">
+                        <thead className="bg-slate-50 text-slate-500 uppercase text-[9px]">
+                          <tr>
+                            <th className="p-2.5">Part #</th>
+                            <th className="p-2.5 text-center">Past Count</th>
+                            <th className="p-2.5 text-center">Updated Count</th>
+                            <th className="p-2.5 text-right">Change</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 font-mono">
+                          {logStockChanges.map((ch, idx) => (
+                            <tr key={`${ch.part_no}-${idx}`}>
+                              <td className="p-2.5 font-bold text-indigo-700">{ch.part_no}</td>
+                              <td className="p-2.5 text-center text-slate-600">{ch.past_count.toLocaleString()}</td>
+                              <td className="p-2.5 text-center font-bold text-slate-900">{ch.updated_count.toLocaleString()}</td>
+                              <td className={`p-2.5 text-right font-bold ${ch.delta > 0 ? 'text-emerald-700' : ch.delta < 0 ? 'text-rose-700' : 'text-slate-500'}`}>
+                                {ch.delta > 0 ? `+${ch.delta}` : ch.delta}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
 
                   {(inspectingTx.details.log.old_data || inspectingTx.details.log.new_data) && (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1211,7 +1423,8 @@ export default function TransactionsModule({ brand, user }: TransactionsModulePr
                     </div>
                   )}
                 </div>
-              )}
+                );
+              })()}
 
             </div>
 

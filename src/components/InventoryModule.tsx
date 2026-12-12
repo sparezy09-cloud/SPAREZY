@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { Brand, User, InventoryItem, isOwnerOrAdmin } from '../types';
 import { db } from '../dbStore';
+import { buildPartMovements, buildLoggedStockSnapshotMap, normalizePartNo } from '../lib/inventorySyncHelpers';
 import * as XLSX from 'xlsx';
 import { 
   Search, EyeOff, Archive, CheckCircle2, Pencil, 
@@ -44,6 +45,8 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
   const [deletingItemConfirm, setDeletingItemConfirm] = useState<InventoryItem | null>(null);
   const [viewingPartDetails, setViewingPartDetails] = useState<InventoryItem | null>(null);
   const [movementTab, setMovementTab] = useState<'all' | 'sales' | 'purchases' | 'returns' | 'edits'>('all');
+  const [loadingPartHistory, setLoadingPartHistory] = useState(false);
+  const [dbSyncVersion, setDbSyncVersion] = useState(0);
 
   // Quick Order Request from Inventory
   const [orderRequestingItem, setOrderRequestingItem] = useState<InventoryItem | null>(null);
@@ -249,12 +252,28 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
 
   const refreshList = () => {
     setInventoryList(db.getInventory(brand, showArchived));
+    setDbSyncVersion(v => v + 1);
   };
 
   React.useEffect(() => {
     refreshList();
     return db.subscribe(refreshList);
   }, [brand, showArchived]);
+
+  // Fetch complete part movement history & fresh stock from Supabase whenever Part Details opens
+  React.useEffect(() => {
+    if (!viewingPartDetails) return;
+    let active = true;
+    setLoadingPartHistory(true);
+    db.fetchPartHistory(brand, viewingPartDetails.part_no)
+      .catch(err => console.warn('Failed to fetch part movement history on demand:', err))
+      .finally(() => {
+        if (active) setLoadingPartHistory(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [viewingPartDetails?.id, viewingPartDetails?.part_no, brand]);
 
   // Clean selections whenever filters/search text/sort updates
   React.useEffect(() => {
@@ -369,117 +388,32 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
     return result;
   }, [inventoryList, search, showLowStockOnly, lowStockThreshold, columnFilters, sortColumn, sortDirection]);
 
-  // Part Movement calculator for the details popup
+  // Always resolve the live inventory row so stock & MRP inside the modal stay fresh
+  const liveViewingPart = useMemo(() => {
+    if (!viewingPartDetails) return null;
+    const allInv = db.getInventory(brand, true);
+    const byId = allInv.find(i => i.id === viewingPartDetails.id);
+    if (byId) return byId;
+    const targetNo = normalizePartNo(viewingPartDetails.part_no);
+    return allInv.find(i => normalizePartNo(i.part_no) === targetNo) || viewingPartDetails;
+  }, [viewingPartDetails, brand, inventoryList, dbSyncVersion]);
+
+  // Part Movement calculator for the details popup (reactive to every db update & on-demand fetch)
   const partMovements = useMemo(() => {
-    if (!viewingPartDetails) {
+    if (!liveViewingPart) {
       return { sales: [], purchases: [], returns: [], edits: [], unified: [] };
     }
-    const targetNo = viewingPartDetails.part_no.trim().toLowerCase();
-
-    // 1. Match sales
-    const allSales = db.getSales(brand) || [];
-    const allSaleItems = db.getSaleItems(brand) || [];
-    const salesMovements = allSaleItems
-      .filter(item => item.part_no.trim().toLowerCase() === targetNo)
-      .map(item => {
-        const parentSale = allSales.find(s => s.id === item.sale_id);
-        const saleDate = parentSale?.sale_date || parentSale?.created_at || item.created_at || new Date().toISOString();
-        return {
-          id: item.id,
-          type: 'sale' as const,
-          date: saleDate,
-          quantity: item.quantity,
-          mrp: item.mrp || viewingPartDetails.mrp,
-          total: item.final_amount,
-          info: parentSale 
-            ? `Sold to ${parentSale.customer_name} (Invoice: ${parentSale.id.substring(0, 8).toUpperCase()})` 
-            : `Sale Record`,
-          referenceId: item.sale_id,
-          operator: parentSale?.created_by || 'Staff'
-        };
-      });
-
-    // 2. Match purchases
-    const allPurchases = db.getPurchases(brand) || [];
-    const allPurchaseItems = db.getPurchaseItems(brand) || [];
-    const purchasesMovements = allPurchaseItems
-      .filter(item => item.part_no.trim().toLowerCase() === targetNo)
-      .map(item => {
-        const parentPurchase = allPurchases.find(p => p.id === item.purchase_id);
-        const purchaseDate = parentPurchase?.invoice_date || parentPurchase?.created_at || item.created_at || new Date().toISOString();
-        return {
-          id: item.id,
-          type: 'purchase' as const,
-          date: purchaseDate,
-          quantity: item.quantity,
-          mrp: item.mrp || viewingPartDetails.mrp,
-          total: item.quantity * (item.mrp || viewingPartDetails.mrp),
-          info: parentPurchase 
-            ? `Inward Stock: ${parentPurchase.dealer_name} (Inv: ${parentPurchase.invoice_no || parentPurchase.id.substring(0, 8).toUpperCase()})` 
-            : `Purchase Stock Inward`,
-          referenceId: item.purchase_id,
-          operator: parentPurchase?.created_by || 'Staff'
-        };
-      });
-
-    // 3. Match returns
-    const allReturns = db.getReturns(brand) || [];
-    const returnsMovements = allReturns
-      .filter(item => item.part_no.trim().toLowerCase() === targetNo)
-      .map(item => {
-        const returnDate = item.return_date || new Date().toISOString();
-        return {
-          id: item.id,
-          type: 'return' as const,
-          date: returnDate,
-          quantity: item.returned_quantity,
-          mrp: item.refund_amount / (item.returned_quantity || 1) || viewingPartDetails.mrp,
-          total: item.refund_amount,
-          info: `Returned by Customer (Ref Sale: ${item.sale_id.substring(0, 8).toUpperCase()})`,
-          referenceId: item.sale_id,
-          operator: item.created_by || 'Staff'
-        };
-      });
-
-    // 4. Match direct inventory edits made by owner/admin
-    const allEdits = db.getPartEditHistory(brand, viewingPartDetails.part_no) || [];
-    const editsMovements = allEdits.map(edit => {
-      const qtyChange = edit.old_quantity !== undefined && edit.new_quantity !== undefined
-        ? edit.new_quantity - edit.old_quantity
-        : (edit.new_quantity ?? viewingPartDetails.quantity);
-      
-      const displayQty = Math.abs(qtyChange);
-
-      return {
-        id: edit.id,
-        type: 'edit' as const,
-        date: edit.created_at,
-        quantity: displayQty,
-        quantityChange: qtyChange,
-        mrp: edit.new_mrp ?? viewingPartDetails.mrp,
-        total: (edit.new_mrp ?? viewingPartDetails.mrp) * displayQty,
-        info: `Inventory Update: ${edit.summary}`,
-        referenceId: edit.id,
-        operator: edit.user_name || 'Owner'
-      };
+    return buildPartMovements({
+      part: liveViewingPart,
+      sales: db.getSales(brand) || [],
+      saleItems: db.getSaleItems(brand) || [],
+      purchases: db.getPurchases(brand) || [],
+      purchaseItems: db.getPurchaseItems(brand) || [],
+      returns: db.getReturns(brand) || [],
+      edits: db.getPartEditHistory(brand, liveViewingPart.part_no) || [],
+      loggedSnapshots: buildLoggedStockSnapshotMap(db.getTransactionLogs() || []),
     });
-
-    // Combine all and sort by date descending
-    const unifiedMovements = [
-      ...salesMovements,
-      ...purchasesMovements,
-      ...returnsMovements,
-      ...editsMovements
-    ].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-
-    return {
-      sales: salesMovements,
-      purchases: purchasesMovements,
-      returns: returnsMovements,
-      edits: editsMovements,
-      unified: unifiedMovements
-    };
-  }, [viewingPartDetails, brand]);
+  }, [liveViewingPart, brand, dbSyncVersion]);
 
   // 2. Pagination Math
   const totalPages = Math.ceil(filteredList.length / itemsPerPage) || 1;
@@ -2367,7 +2301,7 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
       {/* Part Movement and History Details Modal */}
       {viewingPartDetails && (
         <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-4xl border border-slate-200 overflow-hidden transform transition duration-300 animate-in fade-in zoom-in-95 duration-150 flex flex-col max-h-[85vh]">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl border border-slate-200 overflow-hidden transform transition duration-300 animate-in fade-in zoom-in-95 duration-150 flex flex-col max-h-[85vh]">
             
             {/* Modal Header */}
             <div className="bg-slate-50 px-6 py-5 border-b border-slate-200 shrink-0 flex items-center justify-between">
@@ -2377,18 +2311,23 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
                   <span className="font-sans text-[10px] uppercase font-extrabold text-indigo-700 bg-indigo-50 border border-indigo-100 px-2 py-0.5 rounded-full tracking-wider">
                     Part Details &amp; Movement Ledger
                   </span>
+                  {loadingPartHistory && (
+                    <span className="text-[10px] font-semibold text-indigo-600 animate-pulse">
+                      Syncing history...
+                    </span>
+                  )}
                 </div>
                 <h3 className="font-bold text-slate-900 text-lg font-sans flex items-baseline gap-2">
-                  <span className="font-mono text-indigo-600 font-extrabold tracking-tight">{viewingPartDetails.part_no}</span>
+                  <span className="font-mono text-indigo-600 font-extrabold tracking-tight">{(liveViewingPart || viewingPartDetails).part_no}</span>
                   <span className="text-slate-400 font-normal">|</span>
-                  <span className="text-slate-700 text-sm font-semibold">{viewingPartDetails.part_name}</span>
+                  <span className="text-slate-700 text-sm font-semibold">{(liveViewingPart || viewingPartDetails).part_name}</span>
                 </h3>
               </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => {
-                    const item = viewingPartDetails;
+                    const item = liveViewingPart || viewingPartDetails;
                     setViewingPartDetails(null);
                     handleOpenOrderRequestModal(item);
                   }}
@@ -2423,7 +2362,7 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
                   <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-2xs">
                     <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">HSN / SAC Code</span>
                     <span className="text-base font-bold font-mono text-indigo-700 mt-1 block">
-                      {viewingPartDetails.hsn || <span className="text-slate-400 font-normal italic">Not Specified</span>}
+                      {(liveViewingPart || viewingPartDetails).hsn || <span className="text-slate-400 font-normal italic">Not Specified</span>}
                     </span>
                     <span className="text-[10px] text-slate-500 mt-0.5 block">Harmonized Tariff Code</span>
                   </div>
@@ -2431,7 +2370,7 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
                   <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-2xs">
                     <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">Retail MRP</span>
                     <span className="text-base font-bold font-mono text-slate-900 mt-1 block">
-                      ₹{viewingPartDetails.mrp.toLocaleString('en-IN')}
+                      ₹{Number((liveViewingPart || viewingPartDetails).mrp || 0).toLocaleString('en-IN')}
                     </span>
                     <span className="text-[10px] text-slate-500 mt-0.5 block">Per unit price</span>
                   </div>
@@ -2447,7 +2386,7 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
                   <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-2xs">
                     <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">Status</span>
                     <div className="mt-1">
-                      {viewingPartDetails.is_active !== false ? (
+                      {(liveViewingPart || viewingPartDetails).is_active !== false ? (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
                           <CheckCircle2 className="w-3 h-3" /> Active
                         </span>
@@ -2469,13 +2408,13 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
                 <div className="bg-slate-50 border border-slate-200/80 p-3.5 rounded-xl flex flex-col justify-between shadow-xs">
                   <span className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">Current Stock</span>
                   <div className="flex items-baseline gap-1.5 mt-1.5">
-                    <span className={`text-xl font-black font-mono ${viewingPartDetails.quantity <= lowStockThreshold ? 'text-rose-600' : 'text-slate-900'}`}>
-                      {viewingPartDetails.quantity.toLocaleString()}
+                    <span className={`text-xl font-black font-mono ${(liveViewingPart || viewingPartDetails).quantity <= lowStockThreshold ? 'text-rose-600' : 'text-slate-900'}`}>
+                      {Number((liveViewingPart || viewingPartDetails).quantity || 0).toLocaleString()}
                     </span>
                     <span className="text-[10px] text-slate-400 font-bold">units</span>
                   </div>
                   <div className="mt-1 flex items-center gap-1.5">
-                    {viewingPartDetails.quantity <= lowStockThreshold ? (
+                    {(liveViewingPart || viewingPartDetails).quantity <= lowStockThreshold ? (
                       <span className="text-[9px] text-rose-700 bg-rose-50 border border-rose-100 rounded px-1.5 py-0.5 font-bold uppercase tracking-wide flex items-center gap-1">
                         <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse"></span> Low Stock
                       </span>
@@ -2567,16 +2506,18 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
               {/* History Data Table */}
               <div className="border border-slate-200 rounded-xl overflow-hidden bg-white shadow-xs">
                 <div className="overflow-x-auto">
-                  <table className="min-w-full divide-y divide-slate-200 text-left text-xs font-sans">
+                  <table className="w-full divide-y divide-slate-200 text-left text-xs font-sans">
                     <thead className="bg-slate-50 text-slate-500 uppercase font-bold text-[10px] tracking-wider">
                       <tr>
-                        <th className="p-4">Type</th>
-                        <th className="p-4">Date</th>
-                        <th className="p-4">Quantity / Change</th>
-                        <th className="p-4">Details / Counterparty</th>
-                        <th className="p-4">Unit Price (INR)</th>
-                        <th className="p-4">Total (INR)</th>
-                        <th className="p-4 text-right">Operator</th>
+                        <th className="px-2.5 py-3">Type</th>
+                        <th className="px-2.5 py-3">Date</th>
+                        <th className="px-2.5 py-3">Qty</th>
+                        <th className="px-2.5 py-3 text-center">Past Count</th>
+                        <th className="px-2.5 py-3 text-center">Updated Count</th>
+                        <th className="px-2.5 py-3">Details / Counterparty</th>
+                        <th className="px-2.5 py-3 text-right">Unit Price</th>
+                        <th className="px-2.5 py-3 text-right">Total</th>
+                        <th className="px-2.5 py-3 text-right">Operator</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 text-slate-700">
@@ -2591,7 +2532,7 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
                         if (list.length === 0) {
                           return (
                             <tr>
-                              <td colSpan={7} className="p-12 text-center text-slate-400 font-medium font-sans">
+                              <td colSpan={9} className="p-12 text-center text-slate-400 font-medium font-sans">
                                 <History className="w-8 h-8 text-slate-300 mx-auto mb-2.5" />
                                 No recorded movements matching this filter.
                               </td>
@@ -2599,31 +2540,34 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
                           );
                         }
 
-                        return list.map((mv: any) => (
+                        return list.map((mv: any) => {
+                          const isIncrease = mv.updatedCount > mv.pastCount;
+                          const isDecrease = mv.updatedCount < mv.pastCount;
+                          return (
                           <tr key={mv.id} className="hover:bg-slate-50/50 transition duration-100">
-                            <td className="p-4 font-semibold">
+                            <td className="px-2.5 py-3 font-semibold whitespace-nowrap">
                               {mv.type === 'sale' && (
-                                <span className="px-2.5 py-0.5 text-[9px] bg-red-50 text-red-700 rounded-full border border-red-100 uppercase font-black tracking-wider shadow-2xs">
+                                <span className="px-2 py-0.5 text-[9px] bg-red-50 text-red-700 rounded-full border border-red-100 uppercase font-black tracking-wider shadow-2xs">
                                   Sale
                                 </span>
                               )}
                               {mv.type === 'purchase' && (
-                                <span className="px-2.5 py-0.5 text-[9px] bg-emerald-50 text-emerald-700 rounded-full border border-emerald-100 uppercase font-black tracking-wider shadow-2xs">
+                                <span className="px-2 py-0.5 text-[9px] bg-emerald-50 text-emerald-700 rounded-full border border-emerald-100 uppercase font-black tracking-wider shadow-2xs">
                                   Purchase
                                 </span>
                               )}
                               {mv.type === 'return' && (
-                                <span className="px-2.5 py-0.5 text-[9px] bg-amber-50 text-amber-800 rounded-full border border-amber-100 uppercase font-black tracking-wider shadow-2xs">
+                                <span className="px-2 py-0.5 text-[9px] bg-amber-50 text-amber-800 rounded-full border border-amber-100 uppercase font-black tracking-wider shadow-2xs">
                                   Return
                                 </span>
                               )}
                               {mv.type === 'edit' && (
-                                <span className="px-2.5 py-0.5 text-[9px] bg-purple-50 text-purple-700 rounded-full border border-purple-200 uppercase font-black tracking-wider shadow-2xs inline-flex items-center gap-1">
-                                  <Edit3 className="w-2.5 h-2.5" /> Direct Edit
+                                <span className="px-2 py-0.5 text-[9px] bg-purple-50 text-purple-700 rounded-full border border-purple-200 uppercase font-black tracking-wider shadow-2xs inline-flex items-center gap-1">
+                                  <Edit3 className="w-2.5 h-2.5" /> Edit
                                 </span>
                               )}
                             </td>
-                            <td className="p-4 font-mono text-slate-500 whitespace-nowrap text-[11px]">
+                            <td className="px-2.5 py-3 font-mono text-slate-500 whitespace-nowrap text-[11px]">
                               {new Date(mv.date).toLocaleDateString(undefined, {
                                 year: 'numeric',
                                 month: 'short',
@@ -2632,29 +2576,48 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
                                 minute: '2-digit'
                               })}
                             </td>
-                            <td className="p-4 font-bold font-mono text-slate-900">
+                            <td className="px-2.5 py-3 font-bold font-mono text-slate-900 whitespace-nowrap">
                               {mv.type === 'edit' && mv.quantityChange !== undefined ? (
                                 <span className={mv.quantityChange > 0 ? 'text-emerald-700' : mv.quantityChange < 0 ? 'text-rose-700' : 'text-slate-800'}>
-                                  {mv.quantityChange > 0 ? `+${mv.quantityChange}` : mv.quantityChange} units
+                                  {mv.quantityChange > 0 ? `+${mv.quantityChange}` : mv.quantityChange}
                                 </span>
+                              ) : mv.type === 'sale' ? (
+                                <span className="text-rose-700">-{mv.quantity.toLocaleString()}</span>
                               ) : (
-                                `${mv.quantity.toLocaleString()} units`
+                                <span className="text-emerald-700">+{mv.quantity.toLocaleString()}</span>
                               )}
                             </td>
-                            <td className="p-4 font-semibold text-slate-600 max-w-xs truncate" title={mv.info}>
+                            <td className="px-2.5 py-3 text-center font-mono font-semibold text-slate-500 whitespace-nowrap">
+                              <span className="inline-block px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 border border-slate-200">
+                                {Number(mv.pastCount ?? 0).toLocaleString()}
+                              </span>
+                            </td>
+                            <td className="px-2.5 py-3 text-center font-mono font-bold whitespace-nowrap">
+                              <span className={`inline-block px-2 py-0.5 rounded-md border ${
+                                isIncrease
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : isDecrease
+                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                    : 'bg-slate-100 text-slate-700 border-slate-200'
+                              }`}>
+                                {Number(mv.updatedCount ?? 0).toLocaleString()}
+                              </span>
+                            </td>
+                            <td className="px-2.5 py-3 font-semibold text-slate-600 max-w-[200px] truncate" title={mv.info}>
                               {mv.info}
                             </td>
-                            <td className="p-4 font-mono text-slate-600">
+                            <td className="px-2.5 py-3 font-mono text-slate-600 text-right whitespace-nowrap">
                               ₹{mv.mrp.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}
                             </td>
-                            <td className="p-4 font-bold font-mono text-slate-900">
+                            <td className="px-2.5 py-3 font-bold font-mono text-slate-900 text-right whitespace-nowrap">
                               ₹{mv.total.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}
                             </td>
-                            <td className="p-4 text-right text-slate-500 text-[10px] whitespace-nowrap font-bold uppercase tracking-wider">
+                            <td className="px-2.5 py-3 text-right text-slate-500 text-[10px] whitespace-nowrap font-bold uppercase tracking-wider">
                               {mv.operator}
                             </td>
                           </tr>
-                        ));
+                        );
+                        });
                       })()}
                     </tbody>
                   </table>
@@ -2666,7 +2629,7 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
             {/* Modal Footer */}
             <div className="bg-slate-50 px-6 py-4 border-t border-slate-200 shrink-0 flex justify-between items-center text-slate-500 text-xs font-semibold">
               <div className="font-medium">
-                Current Valuation: <span className="font-mono font-bold text-slate-900">₹{(viewingPartDetails.quantity * viewingPartDetails.mrp).toLocaleString()}</span> (Stock × MRP)
+                Current Valuation: <span className="font-mono font-bold text-slate-900">₹{(((liveViewingPart || viewingPartDetails).quantity) * ((liveViewingPart || viewingPartDetails).mrp)).toLocaleString()}</span> (Stock × MRP)
               </div>
               <button
                 type="button"

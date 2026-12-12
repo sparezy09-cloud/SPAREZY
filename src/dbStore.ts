@@ -1,6 +1,21 @@
 import { supabase, isSupabaseConfigured } from './lib/supabaseClient';
 import { idbStore } from './lib/idbStore';
 import { egressTracker } from './lib/egressTracker';
+import {
+  normalizePartNo,
+  findInventoryIndexByPartNo,
+  scrubDatabaseRow,
+  mergeRecordsById,
+  fetchAllPaginatedPages,
+  fetchChildItemsForParentIds,
+  computeSafeDeltaCursor,
+  isMissingColumnError,
+  toCoreSaleItemPayload,
+  toCorePurchaseItemPayload,
+  buildBrandStockTransitionMap,
+  StockChangeSnapshot,
+  StockCountTransition,
+} from './lib/inventorySyncHelpers';
 import { 
   User, InventoryItem, Customer, Sale, SaleItem, ReturnRecord, 
   Purchase, PurchaseItem, BulkUpdateHistory, MRPHistory, TransactionLog, PartInventoryEdit, Brand, CustomerCategory, PaymentStatus, UserRole,
@@ -19,6 +34,8 @@ const KEY_LOGS = 'sparezy_public_logs_fb';
 const KEY_ESTIMATES = 'sparezy_public_estimates_fb';
 const KEY_ACTIVE_USER = 'sparezy_active_user_fb';
 const KEY_ACTIVE_BRAND = 'sparezy_active_brand_fb';
+
+export const TAB_SYNC_ID = `tab_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
 // Safe LocalStorage wrapper to prevent quota/limit errors when database partitions grow large
 try {
@@ -227,42 +244,54 @@ function initLocalFallback() {
 }
 
 // Convert schema fields to JS numeric variables safely
-const scrubRow = (row: any) => {
-  if (!row) return row;
-  const r = { ...row };
-  if (r.mrp !== undefined) r.mrp = Number(r.mrp);
-  if (r.quantity !== undefined) r.quantity = Number(r.quantity);
-  if (r.subtotal !== undefined) r.subtotal = Number(r.subtotal);
-  if (r.discount_percentage !== undefined) r.discount_percentage = Number(r.discount_percentage);
-  if (r.discount_amount !== undefined) r.discount_amount = Number(r.discount_amount);
-  if (r.total_amount !== undefined) r.total_amount = Number(r.total_amount);
-  if (r.total_after_discount !== undefined) r.total_after_discount = Number(r.total_after_discount);
-  if (r.paid_amount !== undefined) r.paid_amount = Number(r.paid_amount);
-  if (r.pending_amount !== undefined) r.pending_amount = Number(r.pending_amount);
-  if (r.returned_quantity !== undefined) r.returned_quantity = Number(r.returned_quantity);
-  if (r.refund_amount !== undefined) r.refund_amount = Number(r.refund_amount);
-  if (r.old_mrp !== undefined) r.old_mrp = Number(r.old_mrp);
-  if (r.new_mrp !== undefined) r.new_mrp = Number(r.new_mrp);
-  if (r.starting_balance !== undefined) r.starting_balance = Number(r.starting_balance);
-  if (r.debit !== undefined) r.debit = Number(r.debit);
-  if (r.credit !== undefined) r.credit = Number(r.credit);
-  if (r.balance !== undefined) r.balance = Number(r.balance);
-  if (r.per_day_salary !== undefined) r.per_day_salary = Number(r.per_day_salary);
-  if (r.salary_earned !== undefined) r.salary_earned = Number(r.salary_earned);
-  if (r.net_price !== undefined && r.net_price !== null) r.net_price = Number(r.net_price);
-  if (r.unit_price !== undefined && r.unit_price !== null) r.unit_price = Number(r.unit_price);
-  
-  if (r.old_data !== undefined) {
-    r.old_data = r.old_data ? (typeof r.old_data === 'string' ? r.old_data : JSON.stringify(r.old_data)) : null;
+const scrubRow = (row: any) => scrubDatabaseRow(row);
+
+// Update an inventory row in Supabase and verify at least one row was actually modified.
+// Falls back to case-insensitive part_no match if the cached row id drifted, and throws
+// clearly if RLS or missing rows prevented the stock update from taking effect.
+async function updateInventoryRowInSupabase(
+  b: 'hyundai' | 'mahindra',
+  invItem: InventoryItem,
+  fields: Record<string, any>
+): Promise<InventoryItem> {
+  if (!isSupabaseConfigured || !supabase) return invItem;
+
+  const { data: updatedById, error: errById } = await supabase
+    .schema(b)
+    .from('inventory')
+    .update(fields)
+    .eq('id', invItem.id)
+    .select('id, part_no, quantity, mrp, is_active, archived_at, updated_at');
+
+  if (errById) {
+    throw new Error(`Failed to update inventory stock for ${invItem.part_no}: ${errById.message}`);
   }
-  if (r.new_data !== undefined) {
-    r.new_data = r.new_data ? (typeof r.new_data === 'string' ? r.new_data : JSON.stringify(r.new_data)) : null;
+
+  if (updatedById && updatedById.length > 0) {
+    return { ...invItem, ...scrubRow(updatedById[0]) };
   }
-  if (r.backup_data_json !== undefined) {
-    r.backup_data_json = r.backup_data_json ? (typeof r.backup_data_json === 'string' ? r.backup_data_json : JSON.stringify(r.backup_data_json)) : undefined;
+
+  // Fallback: look up by trimmed part_no (handles stale cached IDs after bulk re-import)
+  const cleanPartNo = invItem.part_no.trim();
+  const { data: updatedByPartNo, error: errByPart } = await supabase
+    .schema(b)
+    .from('inventory')
+    .update(fields)
+    .ilike('part_no', cleanPartNo)
+    .select('id, part_no, quantity, mrp, is_active, archived_at, updated_at');
+
+  if (errByPart) {
+    throw new Error(`Failed to update inventory stock for ${invItem.part_no}: ${errByPart.message}`);
   }
-  return r;
-};
+
+  if (updatedByPartNo && updatedByPartNo.length > 0) {
+    return { ...invItem, ...scrubRow(updatedByPartNo[0]) };
+  }
+
+  throw new Error(
+    `Stock update for part "${invItem.part_no}" did not modify any row in Supabase (${b}.inventory). Please check Supabase RLS UPDATE permissions or refresh inventory.`
+  );
+}
 
 // Handle incoming realtime signals to propagate changes instantly across browser ports
 function handleRealtimePayload(schema: string, payload: any) {
@@ -271,50 +300,54 @@ function handleRealtimePayload(schema: string, payload: any) {
     const { table, eventType, new: newRow, old: oldRow } = payload;
     console.log(`📡 realtime: schema=${schema} table=${table} type=${eventType}`, payload);
 
-    let targetArray: any[] | null = null;
+    let currentArray: any[] | null = null;
+    let setArray: ((next: any[]) => void) | null = null;
     let partitionKey = '';
-    
+
     if (schema === 'public') {
-      if (table === 'users') { targetArray = cache.users; partitionKey = 'public_users'; }
-      else if (table === 'customers') { targetArray = cache.customers; partitionKey = 'public_customers'; }
-      else if (table === 'customer_ledger') { targetArray = cache.customer_ledger; partitionKey = 'public_ledger'; }
-      else if (table === 'order_requests') { targetArray = cache.order_requests; partitionKey = 'public_orders'; }
-      else if (table === 'staff_attendance') { targetArray = cache.staff_attendance; partitionKey = 'public_attendance'; }
-      else if (table === 'transaction_logs') { targetArray = cache.transaction_logs; partitionKey = 'public_logs'; }
-    } else if (schema === 'hyundai') {
-      targetArray = (cache.hyundai as any)[table];
-      partitionKey = `hyundai_${table}`;
-    } else if (schema === 'mahindra') {
-      targetArray = (cache.mahindra as any)[table];
-      partitionKey = `mahindra_${table}`;
+      if (table === 'users') { currentArray = cache.users; setArray = (n) => { cache.users = n; }; partitionKey = 'public_users'; }
+      else if (table === 'customers') { currentArray = cache.customers; setArray = (n) => { cache.customers = n; }; partitionKey = 'public_customers'; }
+      else if (table === 'customer_ledger') { currentArray = cache.customer_ledger; setArray = (n) => { cache.customer_ledger = n; }; partitionKey = 'public_ledger'; }
+      else if (table === 'order_requests') { currentArray = cache.order_requests; setArray = (n) => { cache.order_requests = n; }; partitionKey = 'public_orders'; }
+      else if (table === 'staff_attendance') { currentArray = cache.staff_attendance; setArray = (n) => { cache.staff_attendance = n; }; partitionKey = 'public_attendance'; }
+      else if (table === 'transaction_logs') { currentArray = cache.transaction_logs; setArray = (n) => { cache.transaction_logs = n; }; partitionKey = 'public_logs'; }
+    } else if (schema === 'hyundai' || schema === 'mahindra') {
+      const brandCache = cache[schema] as any;
+      if (Array.isArray(brandCache[table])) {
+        currentArray = brandCache[table];
+        setArray = (n) => { brandCache[table] = n; };
+        partitionKey = `${schema}_${table}`;
+      }
     }
 
-    if (!targetArray) return;
+    if (!currentArray || !setArray) return;
 
     const processedNewRow = scrubRow(newRow);
+    let nextArray = [...currentArray];
 
-    if (eventType === 'INSERT') {
-      const exists = targetArray.some(x => x.id === processedNewRow.id);
-      if (!exists) {
-        targetArray.unshift(processedNewRow);
-      }
-    } else if (eventType === 'UPDATE') {
-      const idx = targetArray.findIndex(x => x.id === processedNewRow.id);
-      if (idx > -1) {
-        targetArray[idx] = { ...targetArray[idx], ...processedNewRow };
+    if (eventType === 'INSERT' && processedNewRow?.id) {
+      const existsIdx = nextArray.findIndex(x => x.id === processedNewRow.id);
+      if (existsIdx === -1) {
+        nextArray = [processedNewRow, ...nextArray];
       } else {
-        targetArray.unshift(processedNewRow);
+        nextArray[existsIdx] = { ...nextArray[existsIdx], ...processedNewRow };
       }
-    } else if (eventType === 'DELETE') {
-      const idx = targetArray.findIndex(x => x.id === oldRow.id);
+    } else if (eventType === 'UPDATE' && processedNewRow?.id) {
+      const idx = nextArray.findIndex(x => x.id === processedNewRow.id);
       if (idx > -1) {
-        targetArray.splice(idx, 1);
+        nextArray[idx] = { ...nextArray[idx], ...processedNewRow };
+      } else {
+        nextArray = [processedNewRow, ...nextArray];
       }
+    } else if (eventType === 'DELETE' && oldRow?.id) {
+      nextArray = nextArray.filter(x => x.id !== oldRow.id);
     }
+
+    setArray(nextArray);
 
     // Persist to offline IndexedDB partition
     if (partitionKey) {
-      idbStore.set('cache_partitions', partitionKey, targetArray);
+      idbStore.set('cache_partitions', partitionKey, nextArray);
     }
     egressTracker.recordRealtimeDelta(250);
 
@@ -547,15 +580,15 @@ export const db = {
     };
   },
 
-  notify: () => {
+  notify: (broadcast: boolean = true) => {
     listeners.forEach(l => {
       try { l(); } catch (e) { console.error("Error invoking listener:", e); }
     });
-    if (!isSilentUpdating) {
+    if (broadcast && !isSilentUpdating) {
       try {
         if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
           const channel = new BroadcastChannel('sparezy_data_sync_channel');
-          channel.postMessage('sync_trigger');
+          channel.postMessage({ type: 'sync_trigger', senderId: TAB_SYNC_ID });
           channel.close();
         }
       } catch (e) {
@@ -1050,29 +1083,29 @@ export const db = {
 
           // Attempt Delta Sync if we already have parts cached in memory or IDB
           if (!force && lastSyncTimestamp && cache[b].inventory.length > 0) {
-            console.log(`[Egress Optimizer] Executing Delta Sync for ${b}.inventory (fetching parts modified after ${lastSyncTimestamp})...`);
+            const safeDeltaCursor = computeSafeDeltaCursor(lastSyncTimestamp);
+            console.log(`[Egress Optimizer] Executing Delta Sync for ${b}.inventory (fetching parts modified after ${safeDeltaCursor})...`);
             try {
-              const { data: deltaData, error: deltaErr } = await supabase
-                .schema(b)
-                .from('inventory')
-                .select('id, part_no, part_name, quantity, hsn, mrp, brand, is_active, archived_at, created_at, updated_at')
-                .gt('updated_at', lastSyncTimestamp);
+              const { data: deltaData, error: deltaErr } = await fetchAllPaginatedPages<any>(
+                async (from, to) =>
+                  await supabase!
+                    .schema(b)
+                    .from('inventory')
+                    .select('id, part_no, part_name, quantity, hsn, mrp, brand, is_active, archived_at, created_at, updated_at')
+                    .gte('updated_at', safeDeltaCursor)
+                    .order('id', { ascending: true })
+                    .range(from, to),
+                1000
+              );
 
               if (!deltaErr && deltaData) {
                 deltaSyncSuccess = true;
                 if (deltaData.length > 0) {
-                  const deltaMap = new Map(deltaData.map(d => [d.id, scrubRow(d)]));
-                  const updatedInv = cache[b].inventory.map(item => deltaMap.get(item.id) || item);
-                  const existingIds = new Set(cache[b].inventory.map(item => item.id));
-                  for (const d of deltaData) {
-                    if (!existingIds.has(d.id)) {
-                      updatedInv.unshift(scrubRow(d));
-                    }
-                  }
-                  cache[b].inventory = updatedInv;
-                  const estimatedFullBytes = (updatedInv.length || 500) * 220;
+                  const scrubbedDelta = deltaData.map(scrubRow);
+                  cache[b].inventory = mergeRecordsById(cache[b].inventory, scrubbedDelta, true);
+                  const estimatedFullBytes = (cache[b].inventory.length || 500) * 220;
                   const deltaBytes = deltaData.length * 220;
-                  egressTracker.recordDatabaseDeltaSync(estimatedFullBytes, deltaBytes, deltaData.length, updatedInv.length);
+                  egressTracker.recordDatabaseDeltaSync(estimatedFullBytes, deltaBytes, deltaData.length, cache[b].inventory.length);
                   console.log(`[Egress Optimizer] Delta sync applied: ${deltaData.length} modified parts. Egress saved: ~${egressTracker.formatBytes(estimatedFullBytes - deltaBytes)}`);
                 } else {
                   const estimatedFullBytes = cache[b].inventory.length * 220;
@@ -1125,6 +1158,7 @@ export const db = {
                     rangePromises.push(
                       supabase.schema(b).from('inventory')
                         .select('id, part_no, part_name, quantity, hsn, mrp, brand, is_active, archived_at, created_at, updated_at')
+                        .order('id', { ascending: true })
                         .range(from, to)
                     );
                   }
@@ -1178,10 +1212,10 @@ export const db = {
             }
           }
 
-          // 2. SALES ACCESS CHECK (Egress bounded query to active working window)
+          // 2. SALES ACCESS CHECK (Egress bounded query to active working window; select('*') avoids schema-drift failures)
           console.log(`[Query Diagnostic] Running sales select for schema: ${b}`);
           const { data: bSales, error: errSales } = await supabase.schema(b).from('sales')
-            .select('id, invoice_no, customer_id, customer_name, customer_category, sale_date, subtotal, discount_percentage, discount_amount, total_amount, payment_type, payment_status, paid_amount, pending_amount, has_return, returned_items_count, created_by, created_at')
+            .select('*')
             .order('created_at', { ascending: false })
             .limit(250);
           if (errSales) {
@@ -1199,28 +1233,22 @@ export const db = {
             idbStore.set('cache_partitions', `${b}_sales`, cache[b].sales);
           }
 
-          // 3. SALE ITEMS ACCESS CHECK (Egress bounded to active/recent sales)
+          // 3. SALE ITEMS ACCESS CHECK (Chunked + paginated so PostgREST 1,000-row limit never truncates recent invoices)
           console.log(`[Query Diagnostic] Running sale_items select for schema: ${b}`);
-          const recentSaleIds = (bSales || []).map(s => s.id);
-          let bSaleItems: any[] = [];
-          let errSalesItems: any = null;
-          
-          if (recentSaleIds.length > 0) {
-            const chunkSize = 200;
-            for (let i = 0; i < recentSaleIds.length; i += chunkSize) {
-              const chunk = recentSaleIds.slice(i, i + chunkSize);
-              const { data: sItemsData, error: sItemsErr } = await supabase.schema(b).from('sale_items')
-                .select('id, sale_id, part_no, part_name, quantity, mrp, is_net_price, net_price, discount_percentage, final_amount, returned_quantity, created_at')
-                .in('sale_id', chunk);
-              if (sItemsErr) {
-                errSalesItems = sItemsErr;
-                break;
-              }
-              if (sItemsData) {
-                bSaleItems.push(...sItemsData);
-              }
-            }
-          }
+          const recentSaleIds = (bSales || []).map((s: any) => s.id);
+          const { data: bSaleItems, error: errSalesItems } = await fetchChildItemsForParentIds<any>(
+            recentSaleIds,
+            async (chunk, from, to) =>
+              await supabase!
+                .schema(b)
+                .from('sale_items')
+                .select('*')
+                .in('sale_id', chunk)
+                .order('id', { ascending: true })
+                .range(from, to),
+            40,
+            1000
+          );
 
           if (errSalesItems) {
             const errMessage = errSalesItems.message || errSalesItems.details || errSalesItems.hint || 'Permission denied for table sale_items';
@@ -1238,7 +1266,7 @@ export const db = {
           // 4. RETURNS ACCESS CHECK (Egress bounded)
           console.log(`[Query Diagnostic] Running returns select for schema: ${b}`);
           const { data: bReturns, error: errReturns } = await supabase.schema(b).from('returns')
-            .select('id, sale_id, sale_item_id, customer_id, part_no, part_name, returned_quantity, refund_amount, return_date, created_by')
+            .select('*')
             .order('return_date', { ascending: false })
             .limit(200);
           if (errReturns) {
@@ -1271,7 +1299,7 @@ export const db = {
           // 5. PURCHASES ACCESS CHECK (Egress bounded)
           console.log(`[Query Diagnostic] Running purchases select for schema: ${b}`);
           const { data: bPurchases, error: errPurchases } = await supabase.schema(b).from('purchases')
-            .select('id, dealer_name, invoice_no, invoice_date, subtotal, dealer_discount_percentage, discount_amount, total_after_discount, scan_source, created_by, created_at')
+            .select('*')
             .order('invoice_date', { ascending: false })
             .limit(200);
           if (errPurchases) {
@@ -1289,19 +1317,22 @@ export const db = {
             idbStore.set('cache_partitions', `${b}_purchases`, cache[b].purchases);
           }
 
-          // 6. PURCHASE ITEMS ACCESS CHECK (Egress bounded to active/recent purchases)
+          // 6. PURCHASE ITEMS ACCESS CHECK (Chunked + paginated for ALL loaded purchases)
           console.log(`[Query Diagnostic] Running purchase_items select for schema: ${b}`);
-          const recentPurchaseIds = (bPurchases || []).map(p => p.id);
-          let bPItems: any[] = [];
-          let errPItems: any = null;
-
-          if (recentPurchaseIds.length > 0) {
-            const { data: pItemsData, error: pItemsErr } = await supabase.schema(b).from('purchase_items')
-              .select('id, purchase_id, part_no, part_name, hsn, quantity, mrp, is_new_part, matched_inventory, created_at')
-              .in('purchase_id', recentPurchaseIds.slice(0, 150));
-            bPItems = pItemsData || [];
-            errPItems = pItemsErr;
-          }
+          const recentPurchaseIds = (bPurchases || []).map((p: any) => p.id);
+          const { data: bPItems, error: errPItems } = await fetchChildItemsForParentIds<any>(
+            recentPurchaseIds,
+            async (chunk, from, to) =>
+              await supabase!
+                .schema(b)
+                .from('purchase_items')
+                .select('*')
+                .in('purchase_id', chunk)
+                .order('id', { ascending: true })
+                .range(from, to),
+            40,
+            1000
+          );
 
           if (errPItems) {
             const errMessage = errPItems.message || errPItems.details || errPItems.hint || 'Permission denied for table purchase_items';
@@ -2248,13 +2279,13 @@ export const db = {
     } catch (_) {}
   },
 
-  // Inventory lists
+  // Inventory lists (always return fresh array reference so React state updates reliably)
   getInventory: (brand: Brand, includeArchived: boolean = false): InventoryItem[] => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
     if (includeArchived) {
-      return cache[b].inventory;
+      return [...(cache[b].inventory || [])];
     }
-    return cache[b].inventory.filter(item => item.is_active !== false);
+    return (cache[b].inventory || []).filter(item => item.is_active !== false);
   },
 
   saveInventory: (brand: Brand, items: InventoryItem[]) => {
@@ -2807,32 +2838,34 @@ export const db = {
     return true;
   },
 
-  // Sales
+  // Sales (return fresh array copies so React subscribers always detect changes)
   getSales: (brand: Brand): Sale[] => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    return cache[b].sales;
+    return [...(cache[b].sales || [])];
   },
 
   saveSales: (brand: Brand, sales: Sale[]) => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    cache[b].sales = sales;
+    cache[b].sales = [...sales];
     if (!isSupabaseConfigured) {
-      localStorage.setItem(`sparezy_schema_${b}_sales`, JSON.stringify(sales));
+      localStorage.setItem(`sparezy_schema_${b}_sales`, JSON.stringify(cache[b].sales));
     }
+    idbStore.set('cache_partitions', `${b}_sales`, cache[b].sales);
     db.notify();
   },
 
   getSaleItems: (brand: Brand): SaleItem[] => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    return cache[b].sale_items;
+    return [...(cache[b].sale_items || [])];
   },
 
   saveSaleItems: (brand: Brand, items: SaleItem[]) => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    cache[b].sale_items = items;
+    cache[b].sale_items = [...items];
     if (!isSupabaseConfigured) {
-      localStorage.setItem(`sparezy_schema_${b}_sale_items`, JSON.stringify(items));
+      localStorage.setItem(`sparezy_schema_${b}_sale_items`, JSON.stringify(cache[b].sale_items));
     }
+    idbStore.set('cache_partitions', `${b}_sale_items`, cache[b].sale_items);
     db.notify();
   },
 
@@ -2850,89 +2883,120 @@ export const db = {
     customInvoiceNo?: string
   ): Promise<Sale> => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    const inventory = cache[b].inventory;
+    const nextInventory = cache[b].inventory.map(inv => ({ ...inv }));
     const saleId = uuid();
-    const saleItemsList = cache[b].sale_items;
-    
+
     // Auto-generate human-readable invoice number if not provided
     const nextInvSeq = cache[b].sales.length + 1001;
     const invoiceNo = customInvoiceNo?.trim() || `INV-${b.slice(0, 3).toUpperCase()}-${nextInvSeq}`;
 
-    let subtotal = 0;
-    const itemsToSave: SaleItem[] = [];
-    
+    // Validate all requested items before mutating any stock in DB
+    const resolvedLines: { shopItem: (typeof items)[number]; invIdx: number }[] = [];
+    const requestedPerIdx = new Map<number, number>();
     for (const shopItem of items) {
-      const invIdx = inventory.findIndex(inv => inv.part_no.trim().toLowerCase() === shopItem.part_no.trim().toLowerCase());
+      const invIdx = findInventoryIndexByPartNo(nextInventory, shopItem.part_no);
       if (invIdx === -1) {
         throw new Error(`Part number ${shopItem.part_no} not found in inventory.`);
       }
-      
-      const invItem = inventory[invIdx];
-      
-      if (!invItem.is_active) {
-        invItem.is_active = true;
-        invItem.archived_at = null;
+      const invItem = nextInventory[invIdx];
+      const totalRequested = (requestedPerIdx.get(invIdx) || 0) + Number(shopItem.quantity || 0);
+      if (invItem.quantity < totalRequested) {
+        throw new Error(`Insufficient stock for Part No ${invItem.part_no}. Available: ${invItem.quantity}, Requested: ${totalRequested}`);
       }
-      
-      if (invItem.quantity < shopItem.quantity) {
-        throw new Error(`Insufficient stock for Part No ${invItem.part_no}. Available: ${invItem.quantity}, Requested: ${shopItem.quantity}`);
-      }
-      
-      invItem.quantity -= shopItem.quantity;
-      invItem.updated_at = new Date().toISOString();
-      
-      if (isSupabaseConfigured && supabase) {
-        const { error: invErr } = await supabase.schema(b).from('inventory').update({
-          quantity: invItem.quantity,
-          is_active: invItem.is_active,
-          archived_at: invItem.archived_at,
-          updated_at: invItem.updated_at
-        }).eq('id', invItem.id);
-        if (invErr) {
-          throw new Error(`Failed to update inventory stock in database: ${invErr.message}`);
+      requestedPerIdx.set(invIdx, totalRequested);
+      resolvedLines.push({ shopItem, invIdx });
+    }
+
+    let subtotal = 0;
+    const itemsToSave: SaleItem[] = [];
+    const saleStockChanges: StockChangeSnapshot[] = [];
+    const appliedStockRollbacks: { idx: number; prev: InventoryItem }[] = [];
+
+    const rollbackInventoryUpdates = async () => {
+      for (const entry of appliedStockRollbacks.reverse()) {
+        nextInventory[entry.idx] = entry.prev;
+        if (isSupabaseConfigured && supabase) {
+          try {
+            await updateInventoryRowInSupabase(b, entry.prev, {
+              quantity: entry.prev.quantity,
+              is_active: entry.prev.is_active,
+              archived_at: entry.prev.archived_at,
+              updated_at: new Date().toISOString()
+            });
+          } catch (rbErr) {
+            console.error('❌ Failed to rollback inventory item during createSale recovery:', rbErr);
+          }
         }
       }
-      
-      const partMrp = shopItem.mrp !== undefined ? shopItem.mrp : invItem.mrp;
-      const isNetPrice = Boolean(shopItem.is_net_price);
-      const effectivePrice = isNetPrice && shopItem.net_price !== undefined ? shopItem.net_price : partMrp;
-      const itemSubtotal = effectivePrice * shopItem.quantity;
-      // Net price parts do not have further item discount
-      const effectiveDiscountPct = isNetPrice ? 0 : shopItem.discount_percentage;
-      const disAmount = itemSubtotal * (effectiveDiscountPct / 100);
-      const finalAmount = itemSubtotal - disAmount;
-      
-      subtotal += finalAmount;
-      
-      const saleItem: SaleItem = {
-        id: uuid(),
-        sale_id: saleId,
-        part_no: invItem.part_no,
-        part_name: invItem.part_name,
-        quantity: shopItem.quantity,
-        mrp: partMrp,
-        is_net_price: isNetPrice,
-        net_price: isNetPrice ? effectivePrice : undefined,
-        discount_percentage: effectiveDiscountPct,
-        final_amount: finalAmount,
-        returned_quantity: 0,
-        created_at: new Date().toISOString()
-      };
-      
-      itemsToSave.push(saleItem);
+    };
+
+    try {
+      for (const { shopItem, invIdx } of resolvedLines) {
+        const prevInv = { ...nextInventory[invIdx] };
+        const updatedInv: InventoryItem = {
+          ...prevInv,
+          is_active: true,
+          archived_at: null,
+          quantity: prevInv.quantity - Number(shopItem.quantity || 0),
+          updated_at: new Date().toISOString(),
+        };
+
+        const syncedInv = await updateInventoryRowInSupabase(b, updatedInv, {
+          quantity: updatedInv.quantity,
+          is_active: updatedInv.is_active,
+          archived_at: updatedInv.archived_at,
+          updated_at: updatedInv.updated_at,
+        });
+        nextInventory[invIdx] = syncedInv;
+        appliedStockRollbacks.push({ idx: invIdx, prev: prevInv });
+
+        const partMrp = shopItem.mrp !== undefined ? Number(shopItem.mrp) : Number(syncedInv.mrp || 0);
+        const isNetPrice = Boolean(shopItem.is_net_price);
+        const effectivePrice = isNetPrice && shopItem.net_price !== undefined ? Number(shopItem.net_price) : partMrp;
+        const qty = Number(shopItem.quantity || 0);
+        const itemSubtotal = effectivePrice * qty;
+        const effectiveDiscountPct = isNetPrice ? 0 : Number(shopItem.discount_percentage || 0);
+        const disAmount = itemSubtotal * (effectiveDiscountPct / 100);
+        const finalAmount = itemSubtotal - disAmount;
+
+        subtotal += finalAmount;
+
+        const saleItem: SaleItem = {
+          id: uuid(),
+          sale_id: saleId,
+          part_no: syncedInv.part_no,
+          part_name: syncedInv.part_name,
+          quantity: qty,
+          mrp: partMrp,
+          is_net_price: isNetPrice,
+          net_price: isNetPrice ? effectivePrice : undefined,
+          discount_percentage: effectiveDiscountPct,
+          final_amount: finalAmount,
+          returned_quantity: 0,
+          created_at: new Date().toISOString()
+        };
+
+        itemsToSave.push(saleItem);
+        saleStockChanges.push({
+          part_no: syncedInv.part_no,
+          past_count: Number(prevInv.quantity || 0),
+          updated_count: Number(syncedInv.quantity || 0),
+          delta: Number(syncedInv.quantity || 0) - Number(prevInv.quantity || 0),
+          ref_id: saleItem.id,
+        });
+      }
+    } catch (stockErr) {
+      await rollbackInventoryUpdates();
+      throw stockErr;
     }
-    
-    if (!isSupabaseConfigured) {
-      localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(inventory));
-    }
-    
+
     const discountAmount = subtotal * (discountPercentage / 100);
     const totalAmount = subtotal - discountAmount;
-    
+
     let calculatedPaid = totalAmount;
     let calculatedPending = 0;
     let resolvedPaymentStatus: PaymentStatus = 'Paid';
-    
+
     if (paymentType === 'Payment Pending') {
       calculatedPaid = 0;
       calculatedPending = totalAmount;
@@ -2946,12 +3010,11 @@ export const db = {
       calculatedPending = Math.max(0, totalAmount - paidAmount);
       resolvedPaymentStatus = calculatedPending === 0 ? 'Paid' : (calculatedPaid === 0 ? 'Pending' : 'Custom Amount');
     } else {
-      // UPI or Cash: Full paid
       calculatedPaid = totalAmount;
       calculatedPending = 0;
       resolvedPaymentStatus = 'Paid';
     }
-    
+
     const sale: Sale = {
       id: saleId,
       invoice_no: invoiceNo,
@@ -2974,10 +3037,7 @@ export const db = {
       created_at: new Date().toISOString(),
       items: itemsToSave
     };
-    
-    cache[b].sales.unshift(sale);
-    saleItemsList.push(...itemsToSave);
-    
+
     if (isSupabaseConfigured && supabase) {
       const { error: saleErr } = await supabase.schema(b).from('sales').insert({
         id: sale.id,
@@ -3001,18 +3061,43 @@ export const db = {
       });
       if (saleErr) {
         console.error("❌ Error inserting sale into Supabase:", saleErr);
-        cache[b].sales.shift();
+        await rollbackInventoryUpdates();
         throw new Error(`Failed to save invoice in database: ${saleErr.message}`);
       }
-      
-      const { error: itemsErr } = await supabase.schema(b).from('sale_items').insert(itemsToSave);
+
+      let { error: itemsErr } = await supabase.schema(b).from('sale_items').insert(itemsToSave);
+      if (itemsErr && isMissingColumnError(itemsErr)) {
+        console.warn("⚠️ Retrying sale_items insert with core columns due to schema drift:", itemsErr.message);
+        const retryRes = await supabase
+          .schema(b)
+          .from('sale_items')
+          .insert(itemsToSave.map(toCoreSaleItemPayload));
+        itemsErr = retryRes.error;
+      }
+
       if (itemsErr) {
         console.error("❌ Error inserting sale items into Supabase:", itemsErr);
+        await supabase.schema(b).from('sales').delete().eq('id', sale.id);
+        await rollbackInventoryUpdates();
+        throw new Error(`Failed to save billed parts in database: ${itemsErr.message}`);
       }
-    } else {
-      localStorage.setItem(`sparezy_schema_${b}_sales`, JSON.stringify(cache[b].sales));
-      localStorage.setItem(`sparezy_schema_${b}_sale_items`, JSON.stringify(saleItemsList));
     }
+
+    // Commit immutable cache updates so React subscribers re-render immediately
+    cache[b].inventory = nextInventory;
+    cache[b].sales = [sale, ...cache[b].sales];
+    cache[b].sale_items = mergeRecordsById(cache[b].sale_items, itemsToSave, false);
+
+    if (!isSupabaseConfigured) {
+      localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(cache[b].inventory));
+      localStorage.setItem(`sparezy_schema_${b}_sales`, JSON.stringify(cache[b].sales));
+      localStorage.setItem(`sparezy_schema_${b}_sale_items`, JSON.stringify(cache[b].sale_items));
+    }
+
+    idbStore.set('cache_partitions', `${b}_inventory`, cache[b].inventory);
+    idbStore.set('cache_partitions', `${b}_sales`, cache[b].sales);
+    idbStore.set('cache_partitions', `${b}_sale_items`, cache[b].sale_items);
+    idbStore.set('sync_metadata', `${b}_inventory_synced_at`, new Date().toISOString());
 
     // Auto-record sale in Khatabook Customer Ledger (Debit for the bill)
     const billLedgerEntry: CustomerLedgerEntry = {
@@ -3030,11 +3115,12 @@ export const db = {
       created_by: user.name,
       created_at: sale.created_at
     };
-    cache.customer_ledger.unshift(billLedgerEntry);
+    cache.customer_ledger = [billLedgerEntry, ...cache.customer_ledger];
 
     // If customer paid part or full amount, record payment in Khatabook ledger (Credit)
+    let payLedgerEntry: CustomerLedgerEntry | null = null;
     if (calculatedPaid > 0) {
-      const payLedgerEntry: CustomerLedgerEntry = {
+      payLedgerEntry = {
         id: uuid(),
         customer_id: customerId,
         customer_name: customerName,
@@ -3050,21 +3136,19 @@ export const db = {
         created_by: user.name,
         created_at: new Date(Date.now() + 100).toISOString()
       };
-      cache.customer_ledger.unshift(payLedgerEntry);
+      cache.customer_ledger = [payLedgerEntry, ...cache.customer_ledger];
     }
 
     if (isSupabaseConfigured && supabase) {
       supabase.from('customer_ledger').insert(billLedgerEntry).then();
-      if (calculatedPaid > 0) {
-        const payLedger = cache.customer_ledger[0];
-        supabase.from('customer_ledger').insert(payLedger).then();
+      if (payLedgerEntry) {
+        supabase.from('customer_ledger').insert(payLedgerEntry).then();
       }
     } else {
       localStorage.setItem(KEY_LEDGER, JSON.stringify(cache.customer_ledger));
     }
-    
-    db.logTransaction(user.id, user.name, 'Create Sale', 'Sales', `Created invoice ${invoiceNo} for ${customerName} (₹${totalAmount.toFixed(2)}, Mode: ${paymentType})`, null, sale);
-    lastBrandFetchTime[b] = 0;
+
+    db.logTransaction(user.id, user.name, 'Create Sale', 'Sales', `Created invoice ${invoiceNo} for ${customerName} (₹${totalAmount.toFixed(2)}, Mode: ${paymentType})`, null, { ...sale, stock_changes: saleStockChanges });
     db.notify();
     return sale;
   },
@@ -3143,43 +3227,50 @@ export const db = {
     }
     const sale = sales[saleIdx];
 
-    // Find all sale items for this sale
-    const saleItems = cache[b].sale_items.filter(item => item.sale_id === saleId);
+    // Find all sale items for this sale (fetch from Supabase on-demand if not cached yet)
+    let saleItems = cache[b].sale_items.filter(item => item.sale_id === saleId);
+    if (saleItems.length === 0 && isSupabaseConfigured && supabase) {
+      saleItems = await db.fetchSaleItemsBySaleId(brand, saleId);
+    }
 
-    // Verify inventory items exist and update quantities
-    const inventory = cache[b].inventory;
-    
-    // Perform safety check first
+    // Verify inventory items exist and update quantities immutably
+    const nextInventory = cache[b].inventory.map(inv => ({ ...inv }));
+
     for (const item of saleItems) {
-      const invItem = inventory.find(inv => inv.part_no === item.part_no);
-      if (!invItem) {
+      const invIdx = findInventoryIndexByPartNo(nextInventory, item.part_no);
+      if (invIdx === -1) {
         throw new Error(`Part number ${item.part_no} from sale not found in inventory. Cannot undo.`);
       }
     }
 
-    // Now restore inventory quantities
+    const undoStockChanges: StockChangeSnapshot[] = [];
     for (const item of saleItems) {
-      const invItem = inventory.find(inv => inv.part_no === item.part_no)!;
-      invItem.quantity += item.quantity;
-      invItem.updated_at = new Date().toISOString();
-
-      if (isSupabaseConfigured && supabase) {
-        const { error: invErr } = await supabase.schema(b).from('inventory').update({
-          quantity: invItem.quantity,
-          updated_at: invItem.updated_at
-        }).eq('id', invItem.id);
-        if (invErr) {
-          throw new Error(`Failed to update inventory stock in database: ${invErr.message}`);
-        }
-      }
+      const invIdx = findInventoryIndexByPartNo(nextInventory, item.part_no);
+      const currentInv = nextInventory[invIdx];
+      const pastCount = Number(currentInv.quantity || 0);
+      const updatedInv: InventoryItem = {
+        ...currentInv,
+        quantity: pastCount + Number(item.quantity || 0),
+        is_active: true,
+        archived_at: null,
+        updated_at: new Date().toISOString()
+      };
+      nextInventory[invIdx] = await updateInventoryRowInSupabase(b, updatedInv, {
+        quantity: updatedInv.quantity,
+        is_active: updatedInv.is_active,
+        archived_at: updatedInv.archived_at,
+        updated_at: updatedInv.updated_at
+      });
+      undoStockChanges.push({
+        part_no: nextInventory[invIdx].part_no,
+        past_count: pastCount,
+        updated_count: Number(nextInventory[invIdx].quantity || 0),
+        delta: Number(nextInventory[invIdx].quantity || 0) - pastCount,
+        ref_id: item.id,
+      });
     }
 
-    // Delete Sale Items and Sale from tables/cache
-    cache[b].sale_items = cache[b].sale_items.filter(item => item.sale_id !== saleId);
-    cache[b].sales = cache[b].sales.filter(s => s.id !== saleId);
-
     if (isSupabaseConfigured && supabase) {
-      // First delete sale_items due to foreign keys if they exist
       const { error: sItemsErr } = await supabase.schema(b).from('sale_items').delete().eq('sale_id', saleId);
       if (sItemsErr) {
         console.error("❌ Error deleting sale items from database:", sItemsErr);
@@ -3189,20 +3280,30 @@ export const db = {
       if (saleErr) {
         throw new Error(`Failed to delete sale invoice from database: ${saleErr.message}`);
       }
-    } else {
-      localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(inventory));
+    }
+
+    cache[b].inventory = nextInventory;
+    cache[b].sale_items = cache[b].sale_items.filter(item => item.sale_id !== saleId);
+    cache[b].sales = cache[b].sales.filter(s => s.id !== saleId);
+
+    if (!isSupabaseConfigured) {
+      localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(cache[b].inventory));
       localStorage.setItem(`sparezy_schema_${b}_sales`, JSON.stringify(cache[b].sales));
       localStorage.setItem(`sparezy_schema_${b}_sale_items`, JSON.stringify(cache[b].sale_items));
     }
+    idbStore.set('cache_partitions', `${b}_inventory`, cache[b].inventory);
+    idbStore.set('cache_partitions', `${b}_sales`, cache[b].sales);
+    idbStore.set('cache_partitions', `${b}_sale_items`, cache[b].sale_items);
+    idbStore.set('sync_metadata', `${b}_inventory_synced_at`, new Date().toISOString());
 
     db.logTransaction(
       user.id,
       user.name,
       'Undo Sale',
       'Sales',
-      `Undid sale invoice ${saleId} for ${sale.customer_name}. Returned ${saleItems.length} items (total parts quantity: ${saleItems.reduce((acc, curr) => acc + curr.quantity, 0)}) to inventory.`,
+      `Undid sale invoice ${sale.invoice_no || saleId} for ${sale.customer_name}. Returned ${saleItems.length} items (total parts quantity: ${saleItems.reduce((acc, curr) => acc + curr.quantity, 0)}) to inventory.`,
       sale,
-      null
+      { stock_changes: undoStockChanges }
     );
 
     db.notify();
@@ -3211,15 +3312,16 @@ export const db = {
   // Returns
   getReturns: (brand: Brand): ReturnRecord[] => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    return cache[b].returns;
+    return [...(cache[b].returns || [])];
   },
 
   saveReturns: (brand: Brand, records: ReturnRecord[]) => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    cache[b].returns = records;
+    cache[b].returns = [...records];
     if (!isSupabaseConfigured) {
-      localStorage.setItem(`sparezy_schema_${b}_returns`, JSON.stringify(records));
+      localStorage.setItem(`sparezy_schema_${b}_returns`, JSON.stringify(cache[b].returns));
     }
+    idbStore.set('cache_partitions', `${b}_returns`, cache[b].returns);
     db.notify();
   },
 
@@ -3234,45 +3336,51 @@ export const db = {
     notes: string = ''
   ) => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    const saleItems = cache[b].sale_items;
-    const sales = cache[b].sales;
-    const inventory = cache[b].inventory;
-    const returns = cache[b].returns;
-    
-    const sItem = saleItems.find(si => si.id === saleItemId);
-    if (!sItem) throw new Error("Sale item not found");
-    
-    const sale = sales.find(s => s.id === saleId);
-    if (!sale) throw new Error("Parent sale not found");
-    
-    const maxReturnable = sItem.quantity - sItem.returned_quantity;
+    const nextSaleItems = cache[b].sale_items.map(si => ({ ...si }));
+    const nextSales = cache[b].sales.map(s => ({ ...s }));
+    const nextInventory = cache[b].inventory.map(inv => ({ ...inv }));
+
+    const sItemIdx = nextSaleItems.findIndex(si => si.id === saleItemId);
+    if (sItemIdx === -1) throw new Error("Sale item not found");
+    const sItem = nextSaleItems[sItemIdx];
+
+    const saleIdx = nextSales.findIndex(s => s.id === saleId);
+    if (saleIdx === -1) throw new Error("Parent sale not found");
+    const sale = nextSales[saleIdx];
+
+    const maxReturnable = sItem.quantity - (sItem.returned_quantity || 0);
     if (returnedQty > maxReturnable) {
       throw new Error(`Cannot return ${returnedQty}. Maximum returnable left is ${maxReturnable}`);
     }
-    
-    sItem.returned_quantity += returnedQty;
+
+    sItem.returned_quantity = (sItem.returned_quantity || 0) + returnedQty;
     if (isSupabaseConfigured && supabase) {
       supabase.schema(b).from('sale_items').update({ returned_quantity: sItem.returned_quantity }).eq('id', sItem.id).then();
     }
-    
-    const invElement = inventory.find(i => i.part_no === sItem.part_no);
-    if (invElement) {
-      invElement.quantity += returnedQty;
+
+    const invIdx = findInventoryIndexByPartNo(nextInventory, sItem.part_no);
+    let returnPastCount = 0;
+    let returnUpdatedCount = 0;
+    if (invIdx > -1) {
+      const invElement = nextInventory[invIdx];
+      returnPastCount = Number(invElement.quantity || 0);
+      invElement.quantity = returnPastCount + Number(returnedQty || 0);
+      returnUpdatedCount = invElement.quantity;
       if (!invElement.is_active) {
         invElement.is_active = true;
         invElement.archived_at = null;
       }
       invElement.updated_at = new Date().toISOString();
       if (isSupabaseConfigured && supabase) {
-        supabase.schema(b).from('inventory').update({
+        updateInventoryRowInSupabase(b, invElement, {
           quantity: invElement.quantity,
           is_active: invElement.is_active,
           archived_at: invElement.archived_at,
           updated_at: invElement.updated_at
-        }).eq('id', invElement.id).then();
+        }).catch(err => console.error('❌ Error updating inventory during return:', err));
       }
     }
-    
+
     const oldSale = { ...sale };
     sale.has_return = true;
     sale.returned_items_count = (sale.returned_items_count || 0) + returnedQty;
@@ -3299,7 +3407,7 @@ export const db = {
         returned_items_count: sale.returned_items_count
       }).eq('id', sale.id).then();
     }
-    
+
     const returnRec: ReturnRecord = {
       id: uuid(),
       sale_id: saleId,
@@ -3317,17 +3425,25 @@ export const db = {
       created_by: user.name,
       created_at: new Date().toISOString()
     };
-    
-    returns.unshift(returnRec);
-    
+
+    cache[b].sale_items = nextSaleItems;
+    cache[b].sales = nextSales;
+    cache[b].inventory = nextInventory;
+    cache[b].returns = [returnRec, ...cache[b].returns];
+
     if (isSupabaseConfigured && supabase) {
       supabase.schema(b).from('returns').insert(returnRec).then();
     } else {
-      localStorage.setItem(`sparezy_schema_${b}_sale_items`, JSON.stringify(saleItems));
-      localStorage.setItem(`sparezy_schema_${b}_sales`, JSON.stringify(sales));
-      localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(inventory));
-      localStorage.setItem(`sparezy_schema_${b}_returns`, JSON.stringify(returns));
+      localStorage.setItem(`sparezy_schema_${b}_sale_items`, JSON.stringify(cache[b].sale_items));
+      localStorage.setItem(`sparezy_schema_${b}_sales`, JSON.stringify(cache[b].sales));
+      localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(cache[b].inventory));
+      localStorage.setItem(`sparezy_schema_${b}_returns`, JSON.stringify(cache[b].returns));
     }
+    idbStore.set('cache_partitions', `${b}_sale_items`, cache[b].sale_items);
+    idbStore.set('cache_partitions', `${b}_sales`, cache[b].sales);
+    idbStore.set('cache_partitions', `${b}_inventory`, cache[b].inventory);
+    idbStore.set('cache_partitions', `${b}_returns`, cache[b].returns);
+    idbStore.set('sync_metadata', `${b}_inventory_synced_at`, new Date().toISOString());
 
     // Record return credit in Customer Khatabook Ledger
     const ledgerEntry: CustomerLedgerEntry = {
@@ -3346,14 +3462,21 @@ export const db = {
       created_by: user.name,
       created_at: new Date().toISOString()
     };
-    cache.customer_ledger.unshift(ledgerEntry);
+    cache.customer_ledger = [ledgerEntry, ...cache.customer_ledger];
     if (isSupabaseConfigured && supabase) {
       supabase.from('customer_ledger').insert(ledgerEntry).then();
     } else {
       localStorage.setItem(KEY_LEDGER, JSON.stringify(cache.customer_ledger));
     }
-    
-    db.logTransaction(user.id, user.name, 'Sale Return', 'Returns', `Processed return for ${sale.invoice_no || saleId}: Returned ${returnedQty}x ${sItem.part_no} (${paymentTreatment}, Refund: ₹${refundAmount})`, oldSale, sale);
+
+    const returnStockChanges: StockChangeSnapshot[] = invIdx > -1 ? [{
+      part_no: sItem.part_no,
+      past_count: returnPastCount,
+      updated_count: returnUpdatedCount,
+      delta: returnUpdatedCount - returnPastCount,
+      ref_id: returnRec.id,
+    }] : [];
+    db.logTransaction(user.id, user.name, 'Sale Return', 'Returns', `Processed return for ${sale.invoice_no || saleId}: Returned ${returnedQty}x ${sItem.part_no} (${paymentTreatment}, Refund: ₹${refundAmount})`, oldSale, { ...sale, stock_changes: returnStockChanges });
     db.notify();
     return returnRec;
   },
@@ -3374,24 +3497,26 @@ export const db = {
 
   savePurchases: (brand: Brand, purchases: Purchase[]) => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    cache[b].purchases = purchases;
+    cache[b].purchases = [...purchases];
     if (!isSupabaseConfigured) {
-      localStorage.setItem(`sparezy_schema_${b}_purchases`, JSON.stringify(purchases));
+      localStorage.setItem(`sparezy_schema_${b}_purchases`, JSON.stringify(cache[b].purchases));
     }
+    idbStore.set('cache_partitions', `${b}_purchases`, cache[b].purchases);
     db.notify();
   },
 
   getPurchaseItems: (brand: Brand): PurchaseItem[] => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    return cache[b].purchase_items;
+    return [...(cache[b].purchase_items || [])];
   },
 
   savePurchaseItems: (brand: Brand, items: PurchaseItem[]) => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    cache[b].purchase_items = items;
+    cache[b].purchase_items = [...items];
     if (!isSupabaseConfigured) {
-      localStorage.setItem(`sparezy_schema_${b}_purchase_items`, JSON.stringify(items));
+      localStorage.setItem(`sparezy_schema_${b}_purchase_items`, JSON.stringify(cache[b].purchase_items));
     }
+    idbStore.set('cache_partitions', `${b}_purchase_items`, cache[b].purchase_items);
     db.notify();
   },
 
@@ -3420,72 +3545,68 @@ export const db = {
     inFlightPurchases.add(syncKey);
 
     try {
-      const listPurchases = cache[b].purchases;
-      const purchaseItemsList = cache[b].purchase_items;
-      const inventory = cache[b].inventory;
-      
-      if (listPurchases.some(p => p.invoice_no.trim().toLowerCase() === cleanInvoice.toLowerCase() && p.dealer_name.trim().toLowerCase() === cleanDealer.toLowerCase())) {
+      const existingPurchases = cache[b].purchases;
+      const nextInventory = cache[b].inventory.map(inv => ({ ...inv }));
+
+      if (existingPurchases.some(p => p.invoice_no.trim().toLowerCase() === cleanInvoice.toLowerCase() && p.dealer_name.trim().toLowerCase() === cleanDealer.toLowerCase())) {
         throw new Error(`Invoice No "${cleanInvoice}" already exists for dealer "${cleanDealer}". To adjust stock quantities or fix this bill, please use the "Fix / Edit Bill" option in Purchase History.`);
       }
 
       const discountAmount = subtotal * (discountPercentage / 100);
       const totalAfterDiscount = subtotal - discountAmount;
-      
+
       const purchaseId = uuid();
       const pItemsToSave: PurchaseItem[] = [];
+      const purchaseStockChanges: StockChangeSnapshot[] = [];
       const mrpLogsToInsert: MRPHistory[] = [];
-      
+
       for (const pItem of items) {
-        const invIdx = inventory.findIndex(i => i.part_no.toLowerCase() === pItem.part_no.toLowerCase());
+        const cleanPartNo = (pItem.part_no || '').trim();
+        const invIdx = findInventoryIndexByPartNo(nextInventory, cleanPartNo);
         const hasMatched = invIdx > -1;
         const shouldUpdateThisMrp = pItem.update_mrp !== undefined ? pItem.update_mrp : updateInventoryMrp;
         const newMrp = Number(pItem.mrp) || 0;
-        
-        if (hasMatched) {
-          const invPart = inventory[invIdx];
-          invPart.quantity += pItem.quantity;
-          const oldMrp = invPart.mrp;
+        const addQty = Number(pItem.quantity) || 0;
+        const pastStockCount = hasMatched ? Number(nextInventory[invIdx].quantity || 0) : 0;
 
-          // If enabled and MRP is positive and differs, update inventory MRP according to invoice
+        if (hasMatched) {
+          const prevPart = nextInventory[invIdx];
+          const oldMrp = Number(prevPart.mrp || 0);
+          const updatedPart: InventoryItem = {
+            ...prevPart,
+            quantity: Number(prevPart.quantity || 0) + addQty,
+            is_active: true,
+            archived_at: null,
+            updated_at: new Date().toISOString(),
+          };
+
           if (shouldUpdateThisMrp && newMrp > 0 && oldMrp !== newMrp) {
-            invPart.mrp = newMrp;
+            updatedPart.mrp = newMrp;
             const mrpLog: MRPHistory = {
               id: uuid(),
-              part_no: invPart.part_no,
+              part_no: updatedPart.part_no,
               old_mrp: oldMrp,
               new_mrp: newMrp,
               changed_by: `${user.name} (Purchase ${cleanInvoice})`,
               changed_at: new Date().toISOString()
             };
-            cache[b].mrp_history.unshift(mrpLog);
             mrpLogsToInsert.push(mrpLog);
           }
 
-          if (!invPart.is_active) {
-            invPart.is_active = true;
-            invPart.archived_at = null;
-          }
-          invPart.updated_at = new Date().toISOString();
-          
-          if (isSupabaseConfigured && supabase) {
-            const { error: invErr } = await supabase.schema(b).from('inventory').update({
-              quantity: invPart.quantity,
-              mrp: invPart.mrp,
-              is_active: invPart.is_active,
-              archived_at: invPart.archived_at,
-              updated_at: invPart.updated_at
-            }).eq('id', invPart.id);
-            if (invErr) {
-              throw new Error(`Failed to update stock quantity & MRP for part ${invPart.part_no}: ${invErr.message}`);
-            }
-          }
+          nextInventory[invIdx] = await updateInventoryRowInSupabase(b, updatedPart, {
+            quantity: updatedPart.quantity,
+            mrp: updatedPart.mrp,
+            is_active: updatedPart.is_active,
+            archived_at: updatedPart.archived_at,
+            updated_at: updatedPart.updated_at
+          });
         } else {
           const initialPartMrp = newMrp > 0 ? newMrp : 0;
           const newInv: InventoryItem = {
             id: uuid(),
-            part_no: pItem.part_no,
-            part_name: pItem.part_name || 'New Spares Part',
-            quantity: pItem.quantity,
+            part_no: cleanPartNo,
+            part_name: (pItem.part_name || '').trim() || 'New Spares Part',
+            quantity: addQty,
             hsn: pItem.hsn || '',
             mrp: initialPartMrp,
             brand,
@@ -3494,7 +3615,6 @@ export const db = {
             created_at: new Date().toISOString(),
             updated_at: new Date().toISOString()
           };
-          inventory.push(newInv);
           if (initialPartMrp > 0) {
             const mrpLog: MRPHistory = {
               id: uuid(),
@@ -3504,36 +3624,51 @@ export const db = {
               changed_by: `${user.name} (New Part Purchase ${cleanInvoice})`,
               changed_at: new Date().toISOString()
             };
-            cache[b].mrp_history.unshift(mrpLog);
             mrpLogsToInsert.push(mrpLog);
           }
           if (isSupabaseConfigured && supabase) {
-            const { error: invErr } = await supabase.schema(b).from('inventory').insert(newInv);
+            const { data: insertedInv, error: invErr } = await supabase
+              .schema(b)
+              .from('inventory')
+              .insert(newInv)
+              .select('*');
             if (invErr) {
-               throw new Error(`Failed to add new part ${pItem.part_no} to DB: ${invErr.message}`);
+              throw new Error(`Failed to add new part ${cleanPartNo} to DB: ${invErr.message}`);
             }
+            nextInventory.push(insertedInv && insertedInv.length > 0 ? scrubRow(insertedInv[0]) : newInv);
+          } else {
+            nextInventory.push(newInv);
           }
-          db.logTransaction(user.id, user.name, 'Create Inventory', 'Inventory', `Auto-added new part ${pItem.part_no} (MRP ₹${initialPartMrp}) from Purchase ${cleanInvoice}`, null, newInv);
+          db.logTransaction(user.id, user.name, 'Create Inventory', 'Inventory', `Auto-added new part ${cleanPartNo} (MRP ₹${initialPartMrp}) from Purchase ${cleanInvoice}`, null, newInv);
         }
-        
+
+        const matchedInvPart = hasMatched ? nextInventory[invIdx] : nextInventory[nextInventory.length - 1];
         const purchaseItemRec: PurchaseItem = {
           id: uuid(),
           purchase_id: purchaseId,
-          part_no: pItem.part_no,
-          part_name: pItem.part_name,
-          hsn: pItem.hsn,
-          quantity: pItem.quantity,
-          mrp: pItem.mrp,
+          part_no: matchedInvPart?.part_no || cleanPartNo,
+          part_name: pItem.part_name || matchedInvPart?.part_name || 'Spares Part',
+          hsn: pItem.hsn || '',
+          quantity: addQty,
+          mrp: newMrp,
           is_new_part: !hasMatched,
           matched_inventory: hasMatched,
           created_at: new Date().toISOString()
         };
-        
+
         pItemsToSave.push(purchaseItemRec);
+        const updatedStockCount = Number(matchedInvPart?.quantity ?? (pastStockCount + addQty));
+        purchaseStockChanges.push({
+          part_no: purchaseItemRec.part_no,
+          past_count: pastStockCount,
+          updated_count: updatedStockCount,
+          delta: updatedStockCount - pastStockCount,
+          ref_id: purchaseItemRec.id,
+        });
       }
 
-      // Save any newly created MRP history records
       if (mrpLogsToInsert.length > 0) {
+        cache[b].mrp_history = [...mrpLogsToInsert, ...cache[b].mrp_history];
         if (isSupabaseConfigured && supabase) {
           supabase.schema(b).from('mrp_history').insert(mrpLogsToInsert).then(({ error }) => {
             if (error) console.warn("Supabase mrp_history purchase update notice:", error.message);
@@ -3543,7 +3678,7 @@ export const db = {
         }
         idbStore.set('cache_partitions', `${b}_mrp`, cache[b].mrp_history);
       }
-      
+
       const purchase: Purchase = {
         id: purchaseId,
         dealer_name: cleanDealer,
@@ -3555,35 +3690,47 @@ export const db = {
         total_after_discount: totalAfterDiscount,
         scan_source: scanSource,
         created_by: user.name,
-        created_at: new Date().toISOString()
+        created_at: new Date().toISOString(),
+        items: pItemsToSave
       };
-      
-      listPurchases.unshift(purchase);
-      purchaseItemsList.push(...pItemsToSave);
-      
+
       if (isSupabaseConfigured && supabase) {
-        const { error: pErr } = await supabase.schema(b).from('purchases').insert(purchase);
+        const { items: _omitItems, ...purchaseDbRow } = purchase;
+        const { error: pErr } = await supabase.schema(b).from('purchases').insert(purchaseDbRow);
         if (pErr) {
-          // Rollback purchases cache
-          listPurchases.shift();
           throw new Error(`Failed to save purchase details: ${pErr.message}`);
         }
-        const { error: itemsErr } = await supabase.schema(b).from('purchase_items').insert(pItemsToSave);
+        let { error: itemsErr } = await supabase.schema(b).from('purchase_items').insert(pItemsToSave);
+        if (itemsErr && isMissingColumnError(itemsErr)) {
+          console.warn("⚠️ Retrying purchase_items insert with core columns due to schema drift:", itemsErr.message);
+          const retryRes = await supabase
+            .schema(b)
+            .from('purchase_items')
+            .insert(pItemsToSave.map(toCorePurchaseItemPayload));
+          itemsErr = retryRes.error;
+        }
         if (itemsErr) {
           throw new Error(`Purchase main record saved, but line items failed: ${itemsErr.message}`);
         }
-      } else {
-        localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(inventory));
-        localStorage.setItem(`sparezy_schema_${b}_purchases`, JSON.stringify(listPurchases));
-        localStorage.setItem(`sparezy_schema_${b}_purchase_items`, JSON.stringify(purchaseItemsList));
+      }
+
+      cache[b].inventory = nextInventory;
+      cache[b].purchases = [purchase, ...cache[b].purchases];
+      cache[b].purchase_items = mergeRecordsById(cache[b].purchase_items, pItemsToSave, false);
+
+      if (!isSupabaseConfigured) {
+        localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(cache[b].inventory));
+        localStorage.setItem(`sparezy_schema_${b}_purchases`, JSON.stringify(cache[b].purchases));
+        localStorage.setItem(`sparezy_schema_${b}_purchase_items`, JSON.stringify(cache[b].purchase_items));
         localStorage.setItem(`sparezy_schema_${b}_mrp_history`, JSON.stringify(cache[b].mrp_history));
       }
-      idbStore.set('cache_partitions', `${b}_inventory`, inventory);
-      idbStore.set('cache_partitions', `${b}_purchases`, listPurchases);
-      idbStore.set('cache_partitions', `${b}_purchase_items`, purchaseItemsList);
-      
+      idbStore.set('cache_partitions', `${b}_inventory`, cache[b].inventory);
+      idbStore.set('cache_partitions', `${b}_purchases`, cache[b].purchases);
+      idbStore.set('cache_partitions', `${b}_purchase_items`, cache[b].purchase_items);
+      idbStore.set('sync_metadata', `${b}_inventory_synced_at`, new Date().toISOString());
+
       const mrpChangeSummary = mrpLogsToInsert.length > 0 ? ` (${mrpLogsToInsert.length} inventory MRPs updated)` : '';
-      db.logTransaction(user.id, user.name, 'Create Purchase', 'Purchases', `Added brand purchase invoice ${cleanInvoice} for dealer ${cleanDealer}${mrpChangeSummary}`, null, purchase);
+      db.logTransaction(user.id, user.name, 'Create Purchase', 'Purchases', `Added brand purchase invoice ${cleanInvoice} for dealer ${cleanDealer}${mrpChangeSummary}`, null, { ...purchase, stock_changes: purchaseStockChanges });
       db.notify();
       return purchase;
     } finally {
@@ -3614,21 +3761,19 @@ export const db = {
     user: User
   ): Promise<Purchase> => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    const listPurchases = cache[b].purchases;
-    const purchaseItemsList = cache[b].purchase_items;
-    const inventory = cache[b].inventory;
+    const nextPurchases = [...cache[b].purchases];
+    const nextInventory = cache[b].inventory.map(inv => ({ ...inv }));
 
-    const existingIdx = listPurchases.findIndex(p => p.id === purchaseId);
+    const existingIdx = nextPurchases.findIndex(p => p.id === purchaseId);
     if (existingIdx === -1) {
       throw new Error(`Purchase invoice with ID ${purchaseId} not found.`);
     }
 
-    const oldPurchase = listPurchases[existingIdx];
+    const oldPurchase = nextPurchases[existingIdx];
     const cleanInvoice = updatedData.invoice_no.trim();
     const cleanDealer = updatedData.dealer_name.trim();
 
-    // Verify invoice number uniqueness against other invoices
-    const duplicate = listPurchases.find(p => 
+    const duplicate = nextPurchases.find(p => 
       p.id !== purchaseId &&
       p.invoice_no.trim().toLowerCase() === cleanInvoice.toLowerCase() &&
       p.dealer_name.trim().toLowerCase() === cleanDealer.toLowerCase()
@@ -3637,15 +3782,15 @@ export const db = {
       throw new Error(`Another purchase invoice with number "${cleanInvoice}" already exists for dealer "${cleanDealer}".`);
     }
 
-    const oldItems = purchaseItemsList.filter(pi => pi.purchase_id === purchaseId);
+    let oldItems = cache[b].purchase_items.filter(pi => pi.purchase_id === purchaseId);
+    if (oldItems.length === 0 && isSupabaseConfigured && supabase) {
+      oldItems = await db.fetchPurchaseItemsByPurchaseId(brand, purchaseId);
+    }
 
-    // Compute stock difference per part: delta = newQuantity - oldQuantity
-    // If delta > 0: add to inventory stock
-    // If delta < 0: deduct from inventory stock
     const partDeltas = new Map<string, { part_no: string; part_name: string; oldQty: number; newQty: number; mrp: number; update_mrp?: boolean }>();
 
     for (const oi of oldItems) {
-      const key = oi.part_no.trim().toLowerCase();
+      const key = normalizePartNo(oi.part_no);
       partDeltas.set(key, {
         part_no: oi.part_no,
         part_name: oi.part_name,
@@ -3656,7 +3801,7 @@ export const db = {
     }
 
     for (const ni of updatedData.items) {
-      const key = ni.part_no.trim().toLowerCase();
+      const key = normalizePartNo(ni.part_no);
       const existing = partDeltas.get(key);
       if (existing) {
         existing.newQty += Number(ni.quantity || 0);
@@ -3664,7 +3809,7 @@ export const db = {
         existing.update_mrp = ni.update_mrp;
       } else {
         partDeltas.set(key, {
-          part_no: ni.part_no,
+          part_no: ni.part_no.trim(),
           part_name: ni.part_name || 'Spares Part',
           oldQty: 0,
           newQty: Number(ni.quantity || 0),
@@ -3676,21 +3821,24 @@ export const db = {
 
     const mrpLogsToInsert: MRPHistory[] = [];
 
-    // Apply stock delta to inventory items
     for (const [key, info] of partDeltas.entries()) {
       const deltaQty = info.newQty - info.oldQty;
-      const invIdx = inventory.findIndex(i => i.part_no.trim().toLowerCase() === key);
+      const invIdx = findInventoryIndexByPartNo(nextInventory, key);
 
       if (invIdx > -1) {
-        const invPart = inventory[invIdx];
+        const invPart = { ...nextInventory[invIdx] };
+        let changed = false;
         if (deltaQty !== 0) {
-          invPart.quantity = Math.max(0, invPart.quantity + deltaQty);
+          invPart.quantity = Math.max(0, Number(invPart.quantity || 0) + deltaQty);
           invPart.updated_at = new Date().toISOString();
+          changed = true;
         }
 
         if (info.update_mrp && info.mrp > 0 && invPart.mrp !== info.mrp) {
           const oldMrp = invPart.mrp;
           invPart.mrp = info.mrp;
+          invPart.updated_at = new Date().toISOString();
+          changed = true;
           const mrpLog: MRPHistory = {
             id: uuid(),
             part_no: invPart.part_no,
@@ -3699,19 +3847,17 @@ export const db = {
             changed_by: `${user.name} (Fixed Purchase ${cleanInvoice})`,
             changed_at: new Date().toISOString()
           };
-          cache[b].mrp_history.unshift(mrpLog);
           mrpLogsToInsert.push(mrpLog);
         }
 
-        if (isSupabaseConfigured && supabase) {
-          await supabase.schema(b).from('inventory').update({
+        if (changed) {
+          nextInventory[invIdx] = await updateInventoryRowInSupabase(b, invPart, {
             quantity: invPart.quantity,
             mrp: invPart.mrp,
             updated_at: invPart.updated_at
-          }).eq('id', invPart.id);
+          });
         }
       } else if (info.newQty > 0) {
-        // Brand new part added during bill fix
         const newInv: InventoryItem = {
           id: uuid(),
           part_no: info.part_no,
@@ -3725,18 +3871,18 @@ export const db = {
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
         };
-        inventory.push(newInv);
         if (isSupabaseConfigured && supabase) {
-          await supabase.schema(b).from('inventory').insert(newInv);
+          const { error: insErr } = await supabase.schema(b).from('inventory').insert(newInv);
+          if (insErr) throw new Error(`Failed to add new part ${info.part_no} during bill fix: ${insErr.message}`);
         }
+        nextInventory.push(newInv);
       }
     }
 
-    // Build replacement line items
     const newPurchaseItems: PurchaseItem[] = updatedData.items.map(it => ({
       id: it.id || uuid(),
       purchase_id: purchaseId,
-      part_no: it.part_no,
+      part_no: it.part_no.trim(),
       part_name: it.part_name,
       hsn: it.hsn || '',
       quantity: Number(it.quantity) || 0,
@@ -3746,22 +3892,23 @@ export const db = {
       created_at: new Date().toISOString()
     }));
 
-    // Update in-memory purchase items
-    const remainingItems = purchaseItemsList.filter(pi => pi.purchase_id !== purchaseId);
-    remainingItems.push(...newPurchaseItems);
-    cache[b].purchase_items = remainingItems;
-
-    // Update Supabase purchase_items
     if (isSupabaseConfigured && supabase) {
       await supabase.schema(b).from('purchase_items').delete().eq('purchase_id', purchaseId);
       if (newPurchaseItems.length > 0) {
-        await supabase.schema(b).from('purchase_items').insert(newPurchaseItems);
+        let { error: itemsErr } = await supabase.schema(b).from('purchase_items').insert(newPurchaseItems);
+        if (itemsErr && isMissingColumnError(itemsErr)) {
+          const retryRes = await supabase
+            .schema(b)
+            .from('purchase_items')
+            .insert(newPurchaseItems.map(toCorePurchaseItemPayload));
+          itemsErr = retryRes.error;
+        }
+        if (itemsErr) {
+          throw new Error(`Failed to save updated purchase items: ${itemsErr.message}`);
+        }
       }
-    } else {
-      localStorage.setItem(`sparezy_schema_${b}_purchase_items`, JSON.stringify(remainingItems));
     }
 
-    // Update purchase record
     const discountAmount = updatedData.subtotal * (updatedData.dealer_discount_percentage / 100);
     const updatedPurchase: Purchase = {
       ...oldPurchase,
@@ -3775,10 +3922,8 @@ export const db = {
       items: newPurchaseItems
     };
 
-    listPurchases[existingIdx] = updatedPurchase;
-
     if (isSupabaseConfigured && supabase) {
-      await supabase.schema(b).from('purchases').update({
+      const { error: pUpdErr } = await supabase.schema(b).from('purchases').update({
         dealer_name: updatedPurchase.dealer_name,
         invoice_no: updatedPurchase.invoice_no,
         invoice_date: updatedPurchase.invoice_date,
@@ -3787,16 +3932,33 @@ export const db = {
         discount_amount: updatedPurchase.discount_amount,
         total_after_discount: updatedPurchase.total_after_discount
       }).eq('id', purchaseId);
-    } else {
-      localStorage.setItem(`sparezy_schema_${b}_purchases`, JSON.stringify(listPurchases));
-      localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(inventory));
+      if (pUpdErr) {
+        throw new Error(`Failed to update purchase invoice header: ${pUpdErr.message}`);
+      }
     }
 
-    idbStore.set('cache_partitions', `${b}_purchases`, listPurchases);
+    nextPurchases[existingIdx] = updatedPurchase;
+    const remainingItems = [
+      ...cache[b].purchase_items.filter(pi => pi.purchase_id !== purchaseId),
+      ...newPurchaseItems
+    ];
+    cache[b].purchases = nextPurchases;
+    cache[b].purchase_items = remainingItems;
+    cache[b].inventory = nextInventory;
+
+    if (!isSupabaseConfigured) {
+      localStorage.setItem(`sparezy_schema_${b}_purchase_items`, JSON.stringify(remainingItems));
+      localStorage.setItem(`sparezy_schema_${b}_purchases`, JSON.stringify(nextPurchases));
+      localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(nextInventory));
+    }
+
+    idbStore.set('cache_partitions', `${b}_purchases`, nextPurchases);
     idbStore.set('cache_partitions', `${b}_purchase_items`, remainingItems);
-    idbStore.set('cache_partitions', `${b}_inventory`, inventory);
+    idbStore.set('cache_partitions', `${b}_inventory`, nextInventory);
+    idbStore.set('sync_metadata', `${b}_inventory_synced_at`, new Date().toISOString());
 
     if (mrpLogsToInsert.length > 0) {
+      cache[b].mrp_history = [...mrpLogsToInsert, ...cache[b].mrp_history];
       if (isSupabaseConfigured && supabase) {
         supabase.schema(b).from('mrp_history').insert(mrpLogsToInsert).then();
       } else {
@@ -3819,70 +3981,103 @@ export const db = {
     return updatedPurchase;
   },
 
-  deletePurchase: (brand: Brand, purchaseId: string, user: User) => {
+  deletePurchase: async (brand: Brand, purchaseId: string, user: User): Promise<void> => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    const listPurchases = cache[b].purchases;
-    const purchaseItemsList = cache[b].purchase_items;
-    const inventory = cache[b].inventory;
-    
-    const deletedPurchase = listPurchases.find(p => p.id === purchaseId);
+    const deletedPurchase = cache[b].purchases.find(p => p.id === purchaseId);
     if (!deletedPurchase) throw new Error("Purchase not found");
-    
-    const itemsRelated = purchaseItemsList.filter(pi => pi.purchase_id === purchaseId);
-    
-    itemsRelated.forEach(ri => {
-      const invElement = inventory.find(inv => inv.part_no.toLowerCase() === ri.part_no.toLowerCase());
-      if (invElement) {
-        invElement.quantity = Math.max(0, invElement.quantity - ri.quantity);
-        invElement.updated_at = new Date().toISOString();
-        if (isSupabaseConfigured && supabase) {
-          supabase.schema(b).from('inventory').update({ quantity: invElement.quantity, updated_at: invElement.updated_at }).eq('id', invElement.id).then();
-        }
-      }
-    });
-    
-    const remainingPurchases = listPurchases.filter(p => p.id !== purchaseId);
-    cache[b].purchases = remainingPurchases;
-    
-    const remainingItems = purchaseItemsList.filter(pi => pi.purchase_id !== purchaseId);
-    cache[b].purchase_items = remainingItems;
-    
-    if (isSupabaseConfigured && supabase) {
-      supabase.schema(b).from('purchases').delete().eq('id', purchaseId).then();
-    } else {
-      localStorage.setItem(`sparezy_schema_${b}_purchases`, JSON.stringify(remainingPurchases));
-      localStorage.setItem(`sparezy_schema_${b}_purchase_items`, JSON.stringify(remainingItems));
-      localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(inventory));
+
+    let itemsRelated = cache[b].purchase_items.filter(pi => pi.purchase_id === purchaseId);
+    if (itemsRelated.length === 0 && isSupabaseConfigured && supabase) {
+      itemsRelated = await db.fetchPurchaseItemsByPurchaseId(brand, purchaseId);
     }
-    
-    db.logTransaction(user.id, user.name, 'Delete Purchase', 'Purchases', `Deleted purchase invoice ${deletedPurchase.invoice_no} and restored inventory quantities`, deletedPurchase, null);
+
+    const nextInventory = cache[b].inventory.map(inv => ({ ...inv }));
+    const deleteStockChanges: StockChangeSnapshot[] = [];
+
+    for (const ri of itemsRelated) {
+      const invIdx = findInventoryIndexByPartNo(nextInventory, ri.part_no);
+      if (invIdx > -1) {
+        const invElement = { ...nextInventory[invIdx] };
+        const pastCount = Number(invElement.quantity || 0);
+        invElement.quantity = Math.max(0, pastCount - Number(ri.quantity || 0));
+        invElement.updated_at = new Date().toISOString();
+        nextInventory[invIdx] = await updateInventoryRowInSupabase(b, invElement, {
+          quantity: invElement.quantity,
+          updated_at: invElement.updated_at
+        });
+        deleteStockChanges.push({
+          part_no: nextInventory[invIdx].part_no,
+          past_count: pastCount,
+          updated_count: Number(nextInventory[invIdx].quantity || 0),
+          delta: Number(nextInventory[invIdx].quantity || 0) - pastCount,
+          ref_id: ri.id,
+        });
+      }
+    }
+
+    if (isSupabaseConfigured && supabase) {
+      await supabase.schema(b).from('purchase_items').delete().eq('purchase_id', purchaseId);
+      const { error: delErr } = await supabase.schema(b).from('purchases').delete().eq('id', purchaseId);
+      if (delErr) {
+        throw new Error(`Failed to delete purchase invoice from database: ${delErr.message}`);
+      }
+    }
+
+    cache[b].inventory = nextInventory;
+    cache[b].purchases = cache[b].purchases.filter(p => p.id !== purchaseId);
+    cache[b].purchase_items = cache[b].purchase_items.filter(pi => pi.purchase_id !== purchaseId);
+
+    if (!isSupabaseConfigured) {
+      localStorage.setItem(`sparezy_schema_${b}_purchases`, JSON.stringify(cache[b].purchases));
+      localStorage.setItem(`sparezy_schema_${b}_purchase_items`, JSON.stringify(cache[b].purchase_items));
+      localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(cache[b].inventory));
+    }
+    idbStore.set('cache_partitions', `${b}_purchases`, cache[b].purchases);
+    idbStore.set('cache_partitions', `${b}_purchase_items`, cache[b].purchase_items);
+    idbStore.set('cache_partitions', `${b}_inventory`, cache[b].inventory);
+    idbStore.set('sync_metadata', `${b}_inventory_synced_at`, new Date().toISOString());
+
+    db.logTransaction(user.id, user.name, 'Delete Purchase', 'Purchases', `Deleted purchase invoice ${deletedPurchase.invoice_no} and restored inventory quantities`, deletedPurchase, { stock_changes: deleteStockChanges });
     db.notify();
+  },
+
+  getStockTransitionMap: (brand: Brand): Map<string, StockCountTransition> => {
+    const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
+    return buildBrandStockTransitionMap({
+      inventory: cache[b].inventory || [],
+      sales: cache[b].sales || [],
+      saleItems: cache[b].sale_items || [],
+      purchases: cache[b].purchases || [],
+      purchaseItems: cache[b].purchase_items || [],
+      returns: cache[b].returns || [],
+      logs: cache.transaction_logs || [],
+    });
   },
 
   getBulkHistory: (brand: Brand): BulkUpdateHistory[] => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    return cache[b].bulk_update_history;
+    return [...(cache[b].bulk_update_history || [])];
   },
 
   saveBulkHistory: (brand: Brand, history: BulkUpdateHistory[]) => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    cache[b].bulk_update_history = history;
+    cache[b].bulk_update_history = [...history];
     if (!isSupabaseConfigured) {
-      localStorage.setItem(`sparezy_schema_${b}_bulk_update_history`, JSON.stringify(history));
+      localStorage.setItem(`sparezy_schema_${b}_bulk_update_history`, JSON.stringify(cache[b].bulk_update_history));
     }
     db.notify();
   },
 
   getMRPHistory: (brand: Brand): MRPHistory[] => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    return cache[b].mrp_history;
+    return [...(cache[b].mrp_history || [])];
   },
 
   saveMRPHistory: (brand: Brand, history: MRPHistory[]) => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    cache[b].mrp_history = history;
+    cache[b].mrp_history = [...history];
     if (!isSupabaseConfigured) {
-      localStorage.setItem(`sparezy_schema_${b}_mrp_history`, JSON.stringify(history));
+      localStorage.setItem(`sparezy_schema_${b}_mrp_history`, JSON.stringify(cache[b].mrp_history));
     }
     db.notify();
   },
@@ -4624,23 +4819,219 @@ export const db = {
     }
   },
 
-  // Egress optimization helpers
+  // On-demand targeted fetchers so invoice line items & part movement history always display
+  fetchSaleItemsBySaleId: async (brand: Brand, saleId: string): Promise<SaleItem[]> => {
+    const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
+    if (!isSupabaseConfigured || !supabase || !saleId) {
+      return cache[b].sale_items.filter(si => si.sale_id === saleId);
+    }
+
+    const { data, error } = await fetchAllPaginatedPages<any>(
+      async (from, to) =>
+        await supabase!
+          .schema(b)
+          .from('sale_items')
+          .select('*')
+          .eq('sale_id', saleId)
+          .order('id', { ascending: true })
+          .range(from, to),
+      1000
+    );
+
+    if (error) {
+      console.error(`❌ Error fetching sale_items for sale ${saleId}:`, error);
+      return cache[b].sale_items.filter(si => si.sale_id === saleId);
+    }
+
+    const scrubbed = (data || []).map(scrubRow) as SaleItem[];
+    if (scrubbed.length > 0) {
+      cache[b].sale_items = mergeRecordsById(cache[b].sale_items, scrubbed, false);
+      idbStore.set('cache_partitions', `${b}_sale_items`, cache[b].sale_items);
+      db.notify(false);
+    }
+    return scrubbed;
+  },
+
+  fetchPurchaseItemsByPurchaseId: async (brand: Brand, purchaseId: string): Promise<PurchaseItem[]> => {
+    const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
+    if (!isSupabaseConfigured || !supabase || !purchaseId) {
+      return cache[b].purchase_items.filter(pi => pi.purchase_id === purchaseId);
+    }
+
+    const { data, error } = await fetchAllPaginatedPages<any>(
+      async (from, to) =>
+        await supabase!
+          .schema(b)
+          .from('purchase_items')
+          .select('*')
+          .eq('purchase_id', purchaseId)
+          .order('id', { ascending: true })
+          .range(from, to),
+      1000
+    );
+
+    if (error) {
+      console.error(`❌ Error fetching purchase_items for purchase ${purchaseId}:`, error);
+      return cache[b].purchase_items.filter(pi => pi.purchase_id === purchaseId);
+    }
+
+    const scrubbed = (data || []).map(scrubRow) as PurchaseItem[];
+    if (scrubbed.length > 0) {
+      cache[b].purchase_items = mergeRecordsById(cache[b].purchase_items, scrubbed, false);
+      idbStore.set('cache_partitions', `${b}_purchase_items`, cache[b].purchase_items);
+      db.notify(false);
+    }
+    return scrubbed;
+  },
+
+  fetchPartHistory: async (brand: Brand, partNo: string): Promise<void> => {
+    const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
+    const cleanPartNo = (partNo || '').trim();
+    if (!isSupabaseConfigured || !supabase || !cleanPartNo) return;
+
+    const [invRes, saleItemsRes, purchaseItemsRes, returnsRes] = await Promise.all([
+      supabase.schema(b).from('inventory').select('*').ilike('part_no', cleanPartNo),
+      fetchAllPaginatedPages<any>(
+        async (from, to) =>
+          await supabase!
+            .schema(b)
+            .from('sale_items')
+            .select('*')
+            .ilike('part_no', cleanPartNo)
+            .order('id', { ascending: true })
+            .range(from, to),
+        1000
+      ),
+      fetchAllPaginatedPages<any>(
+        async (from, to) =>
+          await supabase!
+            .schema(b)
+            .from('purchase_items')
+            .select('*')
+            .ilike('part_no', cleanPartNo)
+            .order('id', { ascending: true })
+            .range(from, to),
+        1000
+      ),
+      fetchAllPaginatedPages<any>(
+        async (from, to) =>
+          await supabase!
+            .schema(b)
+            .from('returns')
+            .select('*')
+            .ilike('part_no', cleanPartNo)
+            .order('return_date', { ascending: false })
+            .range(from, to),
+        1000
+      ),
+    ]);
+
+    let mutated = false;
+
+    if (!invRes.error && invRes.data && invRes.data.length > 0) {
+      const scrubbedInv = invRes.data.map(scrubRow);
+      cache[b].inventory = mergeRecordsById(cache[b].inventory, scrubbedInv, false);
+      idbStore.set('cache_partitions', `${b}_inventory`, cache[b].inventory);
+      mutated = true;
+    }
+
+    const fetchedSaleItems = (!saleItemsRes.error ? saleItemsRes.data : []).map(scrubRow) as SaleItem[];
+    if (fetchedSaleItems.length > 0) {
+      cache[b].sale_items = mergeRecordsById(cache[b].sale_items, fetchedSaleItems, false);
+      idbStore.set('cache_partitions', `${b}_sale_items`, cache[b].sale_items);
+      mutated = true;
+
+      // Also fetch any missing parent sales so customer names / invoice numbers appear in part history
+      const cachedSaleIds = new Set(cache[b].sales.map(s => s.id));
+      const missingSaleIds = Array.from(new Set(fetchedSaleItems.map(si => si.sale_id).filter(id => id && !cachedSaleIds.has(id))));
+      if (missingSaleIds.length > 0) {
+        const { data: missingSales } = await fetchChildItemsForParentIds<any>(
+          missingSaleIds,
+          async (chunk, from, to) =>
+            await supabase!.schema(b).from('sales').select('*').in('id', chunk).range(from, to),
+          50,
+          1000
+        );
+        if (missingSales.length > 0) {
+          cache[b].sales = mergeRecordsById(cache[b].sales, missingSales.map(scrubRow), false);
+          idbStore.set('cache_partitions', `${b}_sales`, cache[b].sales);
+        }
+      }
+    }
+
+    const fetchedPurchaseItems = (!purchaseItemsRes.error ? purchaseItemsRes.data : []).map(scrubRow) as PurchaseItem[];
+    if (fetchedPurchaseItems.length > 0) {
+      cache[b].purchase_items = mergeRecordsById(cache[b].purchase_items, fetchedPurchaseItems, false);
+      idbStore.set('cache_partitions', `${b}_purchase_items`, cache[b].purchase_items);
+      mutated = true;
+
+      // Also fetch any missing parent purchases so dealer names / invoice numbers appear in part history
+      const cachedPurchaseIds = new Set(cache[b].purchases.map(p => p.id));
+      const missingPurchaseIds = Array.from(new Set(fetchedPurchaseItems.map(pi => pi.purchase_id).filter(id => id && !cachedPurchaseIds.has(id))));
+      if (missingPurchaseIds.length > 0) {
+        const { data: missingPurchases } = await fetchChildItemsForParentIds<any>(
+          missingPurchaseIds,
+          async (chunk, from, to) =>
+            await supabase!.schema(b).from('purchases').select('*').in('id', chunk).range(from, to),
+          50,
+          1000
+        );
+        if (missingPurchases.length > 0) {
+          cache[b].purchases = mergeRecordsById(cache[b].purchases, missingPurchases.map(scrubRow), false);
+          idbStore.set('cache_partitions', `${b}_purchases`, cache[b].purchases);
+        }
+      }
+    }
+
+    const fetchedReturns = (!returnsRes.error ? returnsRes.data : []).map(scrubRow) as ReturnRecord[];
+    if (fetchedReturns.length > 0) {
+      cache[b].returns = mergeRecordsById(cache[b].returns, fetchedReturns, false);
+      idbStore.set('cache_partitions', `${b}_returns`, cache[b].returns);
+      mutated = true;
+    }
+
+    if (mutated) {
+      db.notify(false);
+    }
+  },
+
+  // Egress optimization helpers (paginated so >1,000 rows are never truncated)
   loadAllHistory: async (brand: Brand): Promise<void> => {
     if (!isSupabaseConfigured || !supabase) return;
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
     console.log(`[Egress Optimizer] Loading complete historical archive for ${brand}...`);
     const [salesRes, saleItemsRes, purchasesRes, purchaseItemsRes, returnsRes] = await Promise.all([
-      supabase.schema(b).from('sales').select('*').order('created_at', { ascending: false }),
-      supabase.schema(b).from('sale_items').select('*'),
-      supabase.schema(b).from('purchases').select('*').order('created_at', { ascending: false }),
-      supabase.schema(b).from('purchase_items').select('*'),
-      supabase.schema(b).from('returns').select('*').order('return_date', { ascending: false })
+      fetchAllPaginatedPages<any>(
+        async (from, to) =>
+          await supabase!.schema(b).from('sales').select('*').order('created_at', { ascending: false }).range(from, to),
+        1000
+      ),
+      fetchAllPaginatedPages<any>(
+        async (from, to) =>
+          await supabase!.schema(b).from('sale_items').select('*').order('id', { ascending: true }).range(from, to),
+        1000
+      ),
+      fetchAllPaginatedPages<any>(
+        async (from, to) =>
+          await supabase!.schema(b).from('purchases').select('*').order('created_at', { ascending: false }).range(from, to),
+        1000
+      ),
+      fetchAllPaginatedPages<any>(
+        async (from, to) =>
+          await supabase!.schema(b).from('purchase_items').select('*').order('id', { ascending: true }).range(from, to),
+        1000
+      ),
+      fetchAllPaginatedPages<any>(
+        async (from, to) =>
+          await supabase!.schema(b).from('returns').select('*').order('return_date', { ascending: false }).range(from, to),
+        1000
+      )
     ]);
-    if (salesRes.data) cache[b].sales = salesRes.data.map(scrubRow);
-    if (saleItemsRes.data) cache[b].sale_items = saleItemsRes.data.map(scrubRow);
-    if (purchasesRes.data) cache[b].purchases = purchasesRes.data.map(scrubRow);
-    if (purchaseItemsRes.data) cache[b].purchase_items = purchaseItemsRes.data.map(scrubRow);
-    if (returnsRes.data) cache[b].returns = returnsRes.data.map(scrubRow);
+    if (!salesRes.error && salesRes.data.length > 0) cache[b].sales = salesRes.data.map(scrubRow);
+    if (!saleItemsRes.error && saleItemsRes.data.length > 0) cache[b].sale_items = saleItemsRes.data.map(scrubRow);
+    if (!purchasesRes.error && purchasesRes.data.length > 0) cache[b].purchases = purchasesRes.data.map(scrubRow);
+    if (!purchaseItemsRes.error && purchaseItemsRes.data.length > 0) cache[b].purchase_items = purchaseItemsRes.data.map(scrubRow);
+    if (!returnsRes.error && returnsRes.data.length > 0) cache[b].returns = returnsRes.data.map(scrubRow);
     idbStore.set('cache_partitions', `${b}_sales`, cache[b].sales);
     idbStore.set('cache_partitions', `${b}_sale_items`, cache[b].sale_items);
     idbStore.set('cache_partitions', `${b}_purchases`, cache[b].purchases);

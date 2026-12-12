@@ -1,6 +1,7 @@
 import { useState, useMemo, useEffect } from 'react';
 import { Brand, User, TransactionLog, isOwnerOrAdmin } from '../types';
 import { db } from '../dbStore';
+import { extractStockChangesFromLog } from '../lib/inventorySyncHelpers';
 import * as XLSX from 'xlsx';
 import {
   ShieldCheck, Search, Filter, Calendar, Download, RefreshCw,
@@ -633,6 +634,37 @@ export default function AuditTrail({ brand, user }: AuditTrailProps) {
                         <p className="text-xs text-slate-800 leading-snug font-medium">
                           {log.description}
                         </p>
+
+                        {(() => {
+                          const stockChanges = extractStockChangesFromLog(log);
+                          if (stockChanges.length === 0) return null;
+                          return (
+                            <div className="mt-1.5 flex flex-wrap gap-1.5">
+                              {stockChanges.slice(0, 4).map((ch, idx) => {
+                                const isInc = ch.updated_count > ch.past_count;
+                                const isDec = ch.updated_count < ch.past_count;
+                                return (
+                                  <span
+                                    key={`${ch.part_no}-${idx}`}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200 font-mono text-[10px]"
+                                  >
+                                    <span className="font-bold text-slate-700">{ch.part_no}:</span>
+                                    <span className="text-slate-500">Past {ch.past_count.toLocaleString()}</span>
+                                    <span className="text-slate-400">→</span>
+                                    <span className={`font-bold ${isInc ? 'text-emerald-700' : isDec ? 'text-rose-700' : 'text-slate-700'}`}>
+                                      Updated {ch.updated_count.toLocaleString()}
+                                    </span>
+                                  </span>
+                                );
+                              })}
+                              {stockChanges.length > 4 && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold">
+                                  +{stockChanges.length - 4} more parts
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
                         
                         {/* Expanded Payload Preview */}
                         {isExpanded && hasPayload && (

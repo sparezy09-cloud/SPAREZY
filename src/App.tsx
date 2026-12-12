@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from 'react';
 import { User, UserRole, Brand, isOwnerOrAdmin } from './types';
-import { db } from './dbStore';
+import { db, TAB_SYNC_ID } from './dbStore';
 import { supabase } from './lib/supabaseClient';
 import { useAppUpdateChecker } from "./hooks/useAppUpdateChecker";
 import { UpdateAvailable } from "./components/UpdateAvailable";
@@ -239,9 +239,12 @@ export default function App() {
     try {
       syncChannel = new BroadcastChannel('sparezy_data_sync_channel');
       syncChannel.onmessage = (event) => {
-        if (event.data === 'sync_trigger') {
+        const msg = event.data;
+        const isTrigger = msg === 'sync_trigger' || (msg && typeof msg === 'object' && msg.type === 'sync_trigger');
+        const isOwnTab = msg && typeof msg === 'object' && msg.senderId === TAB_SYNC_ID;
+        if (isTrigger && !isOwnTab) {
           console.log("⚡ [Data Sync Channel] Mutation signal received from other tab. Syncing silently...");
-          silentSync(true); // Force sync if triggered by another tab's mutation
+          silentSync(true); // Force sync only when triggered by another tab's mutation
         }
       };
     } catch (e) {

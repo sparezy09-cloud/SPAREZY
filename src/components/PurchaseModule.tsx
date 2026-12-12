@@ -47,6 +47,8 @@ export default function PurchaseModule({ brand, user }: PurchaseModuleProps) {
   const [allInventoryList, setAllInventoryList] = useState<InventoryItem[]>(() => db.getInventory(brand, true));
   const [inventoryList, setInventoryList] = useState<InventoryItem[]>(() => db.getInventory(brand));
   const [purchasesList, setPurchasesList] = useState<Purchase[]>(() => db.getPurchases(brand));
+  const [allPurchaseItems, setAllPurchaseItems] = useState<PurchaseItem[]>(() => db.getPurchaseItems(brand));
+  const [loadingPurchaseItemsId, setLoadingPurchaseItemsId] = useState<string | null>(null);
   const [toastMessageLocal, setToastMessageLocal] = useState<string | null>(null);
   const isAdmin = isOwnerOrAdmin(user?.role);
 
@@ -54,6 +56,7 @@ export default function PurchaseModule({ brand, user }: PurchaseModuleProps) {
     setAllInventoryList(db.getInventory(brand, true));
     setInventoryList(db.getInventory(brand));
     setPurchasesList(db.getPurchases(brand));
+    setAllPurchaseItems(db.getPurchaseItems(brand));
   };
 
   // Helper to determine scanned part status:
@@ -886,18 +889,39 @@ export default function PurchaseModule({ brand, user }: PurchaseModuleProps) {
 
   const purchaseItemsAssociated = useMemo(() => {
     if (!viewingPurchase) return [];
-    const all = db.getPurchaseItems(brand);
-    return all.filter(pi => pi.purchase_id === viewingPurchase.id);
-  }, [viewingPurchase, brand]);
+    const fromCache = allPurchaseItems.filter(pi => pi.purchase_id === viewingPurchase.id);
+    return fromCache.length > 0 ? fromCache : (viewingPurchase.items || []);
+  }, [viewingPurchase, allPurchaseItems]);
 
-  const handleDeleteSyncedInvoice = (pId: string) => {
+  const stockTransitionMap = useMemo(() => {
+    return db.getStockTransitionMap(brand);
+  }, [brand, allInventoryList, purchasesList, allPurchaseItems]);
+
+  // On-demand fetch if user clicks View on an invoice whose items aren't in local cache yet
+  useEffect(() => {
+    if (!viewingPurchase) return;
+    const cached = db.getPurchaseItems(brand).filter(pi => pi.purchase_id === viewingPurchase.id);
+    if (cached.length > 0 || (viewingPurchase.items && viewingPurchase.items.length > 0)) return;
+    let active = true;
+    setLoadingPurchaseItemsId(viewingPurchase.id);
+    db.fetchPurchaseItemsByPurchaseId(brand, viewingPurchase.id)
+      .catch(err => console.warn('Failed to fetch purchase items on demand:', err))
+      .finally(() => {
+        if (active) setLoadingPurchaseItemsId(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [viewingPurchase?.id, brand]);
+
+  const handleDeleteSyncedInvoice = async (pId: string) => {
     const p = purchasesList.find(x => x.id === pId);
     if (!p) return;
     const confirmed = window.confirm(`WARNING: Deleting purchase invoice ${p.invoice_no} will automatically subtract original parts quantity counts from active stock lists. This cannot be undone. Proceed?`);
     if (!confirmed) return;
 
     try {
-      db.deletePurchase(brand, pId, user);
+      await db.deletePurchase(brand, pId, user);
       refreshComponentData();
       setViewingPurchase(null);
       triggerToast(`Deducted quantities from stock and deleted invoice ${p.invoice_no}!`);
@@ -907,9 +931,11 @@ export default function PurchaseModule({ brand, user }: PurchaseModuleProps) {
   };
 
   // --- FIX / EDIT PREVIOUS BILL LOGIC ---
-  const handleOpenFixBillModal = (p: Purchase) => {
-    const allPurchaseItems = db.getPurchaseItems(brand);
-    const items = allPurchaseItems.filter(pi => pi.purchase_id === p.id);
+  const handleOpenFixBillModal = async (p: Purchase) => {
+    let items = db.getPurchaseItems(brand).filter(pi => pi.purchase_id === p.id);
+    if (items.length === 0) {
+      items = await db.fetchPurchaseItemsByPurchaseId(brand, p.id);
+    }
     const inv = db.getInventory(brand, true);
 
     const lines: FixBillLineItem[] = items.map(it => {
@@ -2450,20 +2476,42 @@ export default function PurchaseModule({ brand, user }: PurchaseModuleProps) {
                 <div className="space-y-2">
                   <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Included parts list</span>
                   <div className="bg-slate-50 rounded-xl p-2.5 space-y-2 divide-y divide-slate-150 max-h-[30vh] overflow-y-auto">
-                    {purchaseItemsAssociated.map((pi) => (
-                      <div key={pi.id} className="pt-2 flex justify-between gap-1 leading-normal text-[11px]">
-                        <div>
-                          <p className="font-mono font-bold text-slate-900">{pi.part_no}</p>
-                          <p className="text-[10px] text-slate-400 font-normal">{pi.part_name}</p>
-                        </div>
-                        <div className="text-right shrink-0">
-                          <p className="font-bold text-slate-800">{pi.quantity} units</p>
-                          <p className="text-[10px] text-slate-400">@ ₹{pi.mrp}</p>
-                        </div>
-                      </div>
-                    ))}
-                    {purchaseItemsAssociated.length === 0 && (
-                      <p className="text-center py-4 text-slate-400 text-[11px] font-normal">No items related to this invoice found.</p>
+                    {loadingPurchaseItemsId === viewingPurchase.id ? (
+                      <p className="text-center py-4 text-slate-500 text-[11px] font-medium">Loading invoice parts from database...</p>
+                    ) : (
+                      <>
+                        {purchaseItemsAssociated.map((pi) => {
+                          const transition =
+                            stockTransitionMap.get(`purchase:${pi.id}`) ||
+                            stockTransitionMap.get(`purchase:${pi.purchase_id}:${(pi.part_no || '').trim().toLowerCase()}`);
+                          return (
+                          <div key={pi.id} className="pt-2 flex justify-between gap-2 leading-normal text-[11px]">
+                            <div className="min-w-0">
+                              <p className="font-mono font-bold text-slate-900">{pi.part_no}</p>
+                              <p className="text-[10px] text-slate-400 font-normal truncate">{pi.part_name}</p>
+                              {transition && (
+                                <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-mono">
+                                  <span className="px-1.5 py-0.5 rounded bg-slate-200/70 text-slate-600 font-semibold">
+                                    Past: {transition.pastCount.toLocaleString()}
+                                  </span>
+                                  <span className="text-slate-400">→</span>
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold">
+                                    Updated: {transition.updatedCount.toLocaleString()}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                            <div className="text-right shrink-0">
+                              <p className="font-bold text-emerald-700 font-mono">+{pi.quantity} units</p>
+                              <p className="text-[10px] text-slate-400">@ ₹{Number(pi.mrp || 0)}</p>
+                            </div>
+                          </div>
+                        );
+                        })}
+                        {purchaseItemsAssociated.length === 0 && (
+                          <p className="text-center py-4 text-slate-400 text-[11px] font-normal">No items related to this invoice found.</p>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>

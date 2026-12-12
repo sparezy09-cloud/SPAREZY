@@ -66,6 +66,10 @@ export default function ReturnModule({ brand, user }: ReturnModuleProps) {
     return db.subscribe(refreshComponentData);
   }, [brand]);
 
+  const stockTransitionMap = useMemo(() => {
+    return db.getStockTransitionMap(brand);
+  }, [brand, salesList, saleItemsList, returnsList]);
+
   const triggerToast = (msg: string) => {
     setToastMessageLocal(msg);
     setTimeout(() => setToastMessageLocal(null), 3500);
@@ -820,7 +824,9 @@ export default function ReturnModule({ brand, user }: ReturnModuleProps) {
             </h3>
 
             <div className="divide-y divide-slate-150 max-h-[70vh] overflow-y-auto pr-1 space-y-3">
-              {returnsList.map((ret) => (
+              {returnsList.map((ret) => {
+                const transition = stockTransitionMap.get(`return:${ret.id}`);
+                return (
                 <div key={ret.id} className="pt-3 text-xs space-y-1.5">
                   <div className="flex justify-between items-baseline">
                     <span className="font-mono font-bold text-slate-900 bg-slate-100 px-1.5 py-0.5 rounded text-[10px]">
@@ -842,10 +848,19 @@ export default function ReturnModule({ brand, user }: ReturnModuleProps) {
                     <span className="text-slate-900 font-mono font-bold text-[11px]">{ret.part_no}: </span>
                     <span className="text-slate-700 font-medium text-[11px]">{ret.part_name}</span>
                   </div>
-                  <div className="flex justify-between items-baseline pt-1">
-                    <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded text-[10px] font-bold flex items-center gap-1">
-                      <span>Restocked +{ret.returned_quantity} pcs</span>
-                    </span>
+                  <div className="flex justify-between items-center flex-wrap gap-1.5 pt-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded text-[10px] font-bold flex items-center gap-1">
+                        <span>Restocked +{ret.returned_quantity} pcs</span>
+                      </span>
+                      {transition && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-mono bg-slate-100 text-slate-700 border border-slate-200 px-1.5 py-0.5 rounded">
+                          <span>Past: {transition.pastCount.toLocaleString()}</span>
+                          <span className="text-slate-400">→</span>
+                          <span className="font-bold text-emerald-700">Updated: {transition.updatedCount.toLocaleString()}</span>
+                        </span>
+                      )}
+                    </div>
                     <span className="font-black text-slate-900 text-xs">
                       ₹{ret.refund_amount.toFixed(2)} refunded
                     </span>
@@ -857,7 +872,8 @@ export default function ReturnModule({ brand, user }: ReturnModuleProps) {
                     )}
                   </div>
                 </div>
-              ))}
+              );
+              })}
               {returnsList.length === 0 && (
                 <div className="text-center py-10 text-slate-400 font-normal space-y-2">
                   <RotateCcw className="w-6 h-6 mx-auto text-slate-300" />

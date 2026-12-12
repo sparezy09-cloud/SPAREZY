@@ -266,6 +266,7 @@ export default function SalesModule({ brand, user }: SalesModuleProps) {
   const [salesList, setSalesList] = useState<Sale[]>(() => db.getSales(brand));
   const [allSaleItems, setAllSaleItems] = useState<SaleItem[]>(() => db.getSaleItems(brand));
   const [expandedInvoiceIds, setExpandedInvoiceIds] = useState<Record<string, boolean>>({});
+  const [loadingSaleItemsIds, setLoadingSaleItemsIds] = useState<Record<string, boolean>>({});
   const [toastMessageLocal, setToastMessageLocal] = useState<string | null>(null);
 
   // Group line items by sale_id for quick O(1) lookup in history table and search
@@ -280,11 +281,36 @@ export default function SalesModule({ brand, user }: SalesModuleProps) {
     return map;
   }, [allSaleItems]);
 
+  const stockTransitionMap = useMemo(() => {
+    return db.getStockTransitionMap(brand);
+  }, [brand, inventoryList, salesList, allSaleItems]);
+
+  const ensureSaleItemsLoaded = async (saleId: string) => {
+    if (!saleId) return;
+    if ((saleItemsBySaleId[saleId]?.length || 0) > 0) return;
+    setLoadingSaleItemsIds(prev => ({ ...prev, [saleId]: true }));
+    try {
+      await db.fetchSaleItemsBySaleId(brand, saleId);
+    } finally {
+      setLoadingSaleItemsIds(prev => {
+        const next = { ...prev };
+        delete next[saleId];
+        return next;
+      });
+    }
+  };
+
   const toggleInvoiceExpand = (invoiceId: string) => {
-    setExpandedInvoiceIds(prev => ({
-      ...prev,
-      [invoiceId]: !prev[invoiceId]
-    }));
+    setExpandedInvoiceIds(prev => {
+      const nextExpanded = !prev[invoiceId];
+      if (nextExpanded) {
+        ensureSaleItemsLoaded(invoiceId);
+      }
+      return {
+        ...prev,
+        [invoiceId]: nextExpanded
+      };
+    });
   };
 
   // Undo confirmation states
@@ -294,8 +320,15 @@ export default function SalesModule({ brand, user }: SalesModuleProps) {
 
   const itemsToRestore = useMemo(() => {
     if (!undoConfirmSale) return [];
-    return db.getSaleItems(brand).filter(item => item.sale_id === undoConfirmSale.id);
-  }, [undoConfirmSale, brand, salesList]);
+    const fromCache = saleItemsBySaleId[undoConfirmSale.id] || [];
+    return fromCache.length > 0 ? fromCache : (undoConfirmSale.items || []);
+  }, [undoConfirmSale, saleItemsBySaleId]);
+
+  useEffect(() => {
+    if (undoConfirmSale && itemsToRestore.length === 0) {
+      ensureSaleItemsLoaded(undoConfirmSale.id);
+    }
+  }, [undoConfirmSale?.id, brand]);
 
   const handleUndoSale = async () => {
     if (!undoConfirmSale) return;
@@ -1328,7 +1361,9 @@ export default function SalesModule({ brand, user }: SalesModuleProps) {
         part_no: p.part_no,
         quantity: p.qty_to_sell,
         discount_percentage: p.is_net_price ? 0 : p.discount_percentage,
-        mrp: p.is_net_price && typeof p.net_price === 'number' ? p.net_price : p.mrp
+        mrp: p.is_net_price && typeof p.net_price === 'number' ? p.net_price : p.mrp,
+        is_net_price: Boolean(p.is_net_price),
+        net_price: p.is_net_price && typeof p.net_price === 'number' ? p.net_price : undefined
       }));
 
       const newSale = await db.createSale(
@@ -1340,7 +1375,8 @@ export default function SalesModule({ brand, user }: SalesModuleProps) {
         globalDiscount,
         effectivePaymentStatus,
         effectiveCustomAmount,
-        user
+        user,
+        checkoutPaymentType
       );
 
       // Clean checkout page
@@ -1394,12 +1430,18 @@ export default function SalesModule({ brand, user }: SalesModuleProps) {
     window.print();
   };
 
-  // Get line items specifically for the print slip modal
+  // Get line items specifically for the print slip modal (reactive to allSaleItems + on-demand fetch fallback)
   const selectedInvoiceItems = useMemo(() => {
     if (!selectedInvoiceForSlip) return [];
-    const allItems = db.getSaleItems(brand);
-    return allItems.filter(item => item.sale_id === selectedInvoiceForSlip.id);
-  }, [selectedInvoiceForSlip, brand]);
+    const fromCache = saleItemsBySaleId[selectedInvoiceForSlip.id] || [];
+    return fromCache.length > 0 ? fromCache : (selectedInvoiceForSlip.items || []);
+  }, [selectedInvoiceForSlip, saleItemsBySaleId]);
+
+  useEffect(() => {
+    if (selectedInvoiceForSlip && selectedInvoiceItems.length === 0) {
+      ensureSaleItemsLoaded(selectedInvoiceForSlip.id);
+    }
+  }, [selectedInvoiceForSlip?.id, brand]);
 
   const handleShareWhatsApp = () => {
     if (!selectedInvoiceForSlip) return;
@@ -2445,27 +2487,27 @@ export default function SalesModule({ brand, user }: SalesModuleProps) {
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-700">
                   {paginatedSalesHistory.map((sale) => {
-                    const items = saleItemsBySaleId[sale.id] || [];
+                    const cachedItems = saleItemsBySaleId[sale.id] || [];
+                    const items = cachedItems.length > 0 ? cachedItems : (sale.items || []);
                     const isExpanded = !!expandedInvoiceIds[sale.id];
+                    const isLoadingItems = !!loadingSaleItemsIds[sale.id];
 
                     return (
                       <React.Fragment key={sale.id}>
                         <tr className={`hover:bg-slate-50/50 transition-colors ${isExpanded ? 'bg-indigo-50/30' : ''}`}>
                           <td className="p-4 pr-1 text-center">
-                            {items.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => toggleInvoiceExpand(sale.id)}
-                                className="p-1 rounded-md text-slate-400 hover:text-indigo-600 hover:bg-slate-100 cursor-pointer transition"
-                                title={isExpanded ? 'Collapse parts' : `Show all ${items.length} parts`}
-                              >
-                                {isExpanded ? (
-                                  <ChevronDown className="w-4 h-4 text-indigo-600" />
-                                ) : (
-                                  <ChevronRight className="w-4 h-4 text-slate-400" />
-                                )}
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => toggleInvoiceExpand(sale.id)}
+                              className="p-1 rounded-md text-slate-400 hover:text-indigo-600 hover:bg-slate-100 cursor-pointer transition"
+                              title={isExpanded ? 'Collapse parts' : (items.length > 0 ? `Show all ${items.length} parts` : 'Load & view billed parts')}
+                            >
+                              {isExpanded ? (
+                                <ChevronDown className="w-4 h-4 text-indigo-600" />
+                              ) : (
+                                <ChevronRight className="w-4 h-4 text-slate-400" />
+                              )}
+                            </button>
                           </td>
                           <td className="p-4 font-mono font-bold text-slate-900 animate-fade-in" title={sale.id}>
                             {sale.id.length > 10 ? `#${sale.id.substring(0, 8).toUpperCase()}` : sale.id}
@@ -2577,25 +2619,60 @@ export default function SalesModule({ brand, user }: SalesModuleProps) {
                                     <tr>
                                       <th className="p-2">Part Number</th>
                                       <th className="p-2">Part Name / Description</th>
-                                      <th className="p-2 text-center">Quantity</th>
+                                      <th className="p-2 text-center">Qty Billed</th>
+                                      <th className="p-2 text-center">Past Count</th>
+                                      <th className="p-2 text-center">Updated Count</th>
                                       <th className="p-2 text-right">Unit MRP</th>
                                       <th className="p-2 text-center">Discount</th>
                                       <th className="p-2 text-right">Line Total</th>
                                     </tr>
                                   </thead>
                                   <tbody className="divide-y divide-slate-100">
-                                    {items.map(item => (
-                                      <tr key={item.id} className="hover:bg-slate-50/50">
-                                        <td className="p-2 font-mono font-bold text-indigo-700 bg-indigo-50/40">
-                                          {item.part_no}
+                                    {isLoadingItems ? (
+                                      <tr>
+                                        <td colSpan={8} className="p-4 text-center text-slate-500 font-medium">
+                                          Loading billed parts from database...
                                         </td>
-                                        <td className="p-2 text-slate-700 font-medium">{item.part_name}</td>
-                                        <td className="p-2 text-center font-bold text-slate-800">{item.quantity}</td>
-                                        <td className="p-2 text-right font-mono text-slate-600">₹{item.mrp.toFixed(2)}</td>
-                                        <td className="p-2 text-center text-slate-500">{item.discount_percentage > 0 ? `${item.discount_percentage}%` : '-'}</td>
-                                        <td className="p-2 text-right font-mono font-bold text-slate-900">₹{item.final_amount.toFixed(2)}</td>
                                       </tr>
-                                    ))}
+                                    ) : items.length === 0 ? (
+                                      <tr>
+                                        <td colSpan={8} className="p-4 text-center text-slate-400 font-normal">
+                                          No billed parts found for this invoice.
+                                        </td>
+                                      </tr>
+                                    ) : (
+                                      items.map(item => {
+                                        const transition =
+                                          stockTransitionMap.get(`sale:${item.id}`) ||
+                                          stockTransitionMap.get(`sale:${item.sale_id}:${(item.part_no || '').trim().toLowerCase()}`);
+                                        return (
+                                        <tr key={item.id} className="hover:bg-slate-50/50">
+                                          <td className="p-2 font-mono font-bold text-indigo-700 bg-indigo-50/40">
+                                            {item.part_no}
+                                          </td>
+                                          <td className="p-2 text-slate-700 font-medium">{item.part_name}</td>
+                                          <td className="p-2 text-center font-bold text-rose-700 font-mono">-{item.quantity}</td>
+                                          <td className="p-2 text-center font-mono font-semibold text-slate-500">
+                                            {transition ? (
+                                              <span className="inline-block px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
+                                                {transition.pastCount.toLocaleString()}
+                                              </span>
+                                            ) : '—'}
+                                          </td>
+                                          <td className="p-2 text-center font-mono font-bold">
+                                            {transition ? (
+                                              <span className="inline-block px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">
+                                                {transition.updatedCount.toLocaleString()}
+                                              </span>
+                                            ) : '—'}
+                                          </td>
+                                          <td className="p-2 text-right font-mono text-slate-600">₹{Number(item.mrp || 0).toFixed(2)}</td>
+                                          <td className="p-2 text-center text-slate-500">{Number(item.discount_percentage || 0) > 0 ? `${item.discount_percentage}%` : '-'}</td>
+                                          <td className="p-2 text-right font-mono font-bold text-slate-900">₹{Number(item.final_amount || 0).toFixed(2)}</td>
+                                        </tr>
+                                      );
+                                      })
+                                    )}
                                   </tbody>
                                 </table>
                               </div>
@@ -3256,24 +3333,34 @@ export default function SalesModule({ brand, user }: SalesModuleProps) {
                 </div>
 
                 <div className="divide-y divide-dashed divide-slate-200">
-                  {selectedInvoiceItems.map((line) => (
-                    <div key={line.id} className="py-2 flex justify-between gap-2.5">
-                      
-                      {/* ONLY SHOW PART NAME, QTY, MRP, DISCOUNT and TOTAL. DO NOT SHOW PART NUMBER! */}
-                      <div>
-                        <p className="font-bold text-[#000]">{line.part_name}</p>
-                        {line.discount_percentage > 0 && (
-                          <span className="text-[10px] text-slate-550 italic">Item Discount: -{line.discount_percentage}%</span>
-                        )}
-                      </div>
-
-                      <div className="flex gap-4 shrink-0 text-[11px] items-baseline">
-                        <span className="w-10 text-center text-slate-600">{line.quantity} &times; {line.mrp}</span>
-                        <span className="w-16 text-right font-bold">₹{line.final_amount.toFixed(0)}</span>
-                      </div>
-
+                  {loadingSaleItemsIds[selectedInvoiceForSlip.id] ? (
+                    <div className="py-4 text-center text-[11px] text-slate-500">
+                      Loading billed parts...
                     </div>
-                  ))}
+                  ) : selectedInvoiceItems.length === 0 ? (
+                    <div className="py-4 text-center text-[11px] text-slate-400">
+                      No line items recorded for this invoice.
+                    </div>
+                  ) : (
+                    selectedInvoiceItems.map((line) => (
+                      <div key={line.id} className="py-2 flex justify-between gap-2.5">
+                        
+                        {/* ONLY SHOW PART NAME, QTY, MRP, DISCOUNT and TOTAL. DO NOT SHOW PART NUMBER! */}
+                        <div>
+                          <p className="font-bold text-[#000]">{line.part_name}</p>
+                          {Number(line.discount_percentage || 0) > 0 && (
+                            <span className="text-[10px] text-slate-550 italic">Item Discount: -{line.discount_percentage}%</span>
+                          )}
+                        </div>
+
+                        <div className="flex gap-4 shrink-0 text-[11px] items-baseline">
+                          <span className="w-10 text-center text-slate-600">{line.quantity} &times; {Number(line.mrp || 0)}</span>
+                          <span className="w-16 text-right font-bold">₹{Number(line.final_amount || 0).toFixed(0)}</span>
+                        </div>
+
+                      </div>
+                    ))
+                  )}
                 </div>
               </div>
 
