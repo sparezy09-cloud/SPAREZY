@@ -4,7 +4,7 @@ import { Brand, User, BulkUpdateHistory, MRPHistory, isOwnerOrAdmin, InventoryIt
 import { db } from '../dbStore';
 import { 
   FileSpreadsheet, UploadCloud, RefreshCw, CheckCircle, 
-  AlertTriangle, History, ArrowLeftRight, HelpCircle 
+  AlertTriangle, History, ArrowLeftRight, HelpCircle, Download 
 } from 'lucide-react';
 
 interface BulkUpdateModuleProps {
@@ -32,6 +32,16 @@ interface ParsedBulkStockRow {
   current_qty?: number;
 }
 
+interface UpdatedDataItem {
+  part_no: string;
+  part_name: string;
+  hsn?: string;
+  old_value: string;
+  new_value: string;
+  update_type: string;
+  status: string;
+}
+
 export default function BulkUpdateModule({ brand, user }: BulkUpdateModuleProps) {
   if (!isOwnerOrAdmin(user.role)) {
     return (
@@ -55,6 +65,18 @@ export default function BulkUpdateModule({ brand, user }: BulkUpdateModuleProps)
   const [isApplying, setIsApplying] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<number>(0);
   const [updateStatusMessage, setUpdateStatusMessage] = useState<string>('');
+
+  // Completed update data modal & quick export
+  const [completedUpdateModal, setCompletedUpdateModal] = useState<{
+    type: 'MRP' | 'Stock';
+    fileName: string;
+    items: UpdatedDataItem[];
+  } | null>(null);
+  const [lastExportableUpdatedData, setLastExportableUpdatedData] = useState<{
+    type: 'MRP' | 'Stock';
+    fileName: string;
+    items: UpdatedDataItem[];
+  } | null>(null);
 
   // Lists
   const [bulkHistory, setBulkHistory] = useState<BulkUpdateHistory[]>(() => db.getBulkHistory(brand));
@@ -400,14 +422,281 @@ export default function BulkUpdateModule({ brand, user }: BulkUpdateModuleProps)
     }
   };
 
+  // Export all current inventory parts pre-formatted for bulk update
+  const handleDownloadCurrentInventory = () => {
+    try {
+      const inventory = db.getInventory(brand, false); // Active inventory items
+      if (!inventory || inventory.length === 0) {
+        alert(`No active inventory items found for ${brand} to export.`);
+        return;
+      }
+
+      const stamp = new Date().toISOString().split('T')[0];
+      let data: any[] = [];
+      let filename = '';
+
+      if (updateType === 'MRP') {
+        filename = `${brand.toLowerCase()}_current_inventory_mrp_${stamp}.xlsx`;
+        data = inventory.map(item => ({
+          'PART NO.': item.part_no,
+          'PART NAME': item.part_name,
+          'HSN': item.hsn || '',
+          'MRP': item.mrp
+        }));
+      } else {
+        filename = `${brand.toLowerCase()}_current_inventory_stock_${stamp}.xlsx`;
+        data = inventory.map(item => ({
+          'PART NO.': item.part_no,
+          'PART NAME': item.part_name,
+          'HSN': item.hsn || '',
+          'QUANTITY': item.quantity
+        }));
+      }
+
+      const worksheet = XLSX.utils.json_to_sheet(data);
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, updateType === 'MRP' ? 'MRP Update' : 'Stock Update');
+
+      XLSX.writeFile(workbook, filename);
+      triggerToast(`Exported ${data.length.toLocaleString()} parts to ${filename}! Edit values and re-upload.`);
+    } catch (err: any) {
+      console.error(err);
+      alert(`Could not export current inventory: ${err.message}`);
+    }
+  };
+
+  // Export the parsed preview table to Excel
+  const handleDownloadPreview = () => {
+    try {
+      const stamp = new Date().toISOString().split('T')[0];
+      let data: any[] = [];
+      let filename = '';
+
+      if (updateType === 'MRP') {
+        filename = `${brand.toLowerCase()}_bulk_mrp_preview_${stamp}.xlsx`;
+        data = parsedMRPs.map(row => ({
+          'Status': row.matched ? (row.is_archived ? 'Archived (Stays Archived)' : 'Existing Active Part') : 'New Part (Archived - 0 Qty)',
+          'Part No.': row.part_no,
+          'Part Name': row.part_name || '',
+          'HSN': row.hsn || '',
+          'Current MRP': row.current_mrp ?? '',
+          'New MRP (To Apply)': row.mrp
+        }));
+      } else {
+        filename = `${brand.toLowerCase()}_bulk_stock_preview_${stamp}.xlsx`;
+        data = parsedStocks.map(row => ({
+          'Status': row.matched ? (row.is_archived ? 'Archived (Will be Unarchived)' : 'Existing Active Part') : 'New Part (Active Mode)',
+          'Part No.': row.part_no,
+          'Part Name': row.part_name || '',
+          'HSN': row.hsn || '',
+          'Current Quantity': row.current_qty ?? '',
+          'New Quantity (To Apply)': row.quantity
+        }));
+      }
+
+      if (data.length === 0) {
+        alert("No parsed preview rows available to download.");
+        return;
+      }
+
+      const worksheet = XLSX.utils.json_to_sheet(data);
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'Parsed Preview');
+
+      XLSX.writeFile(workbook, filename);
+      triggerToast(`Exported preview of ${data.length.toLocaleString()} rows to ${filename}!`);
+    } catch (err: any) {
+      console.error(err);
+      alert(`Could not export preview: ${err.message}`);
+    }
+  };
+
+  // Export past bulk update history details to Excel
+  const handleDownloadHistoryLog = (h: BulkUpdateHistory) => {
+    try {
+      const stamp = new Date(h.created_at).toISOString().split('T')[0];
+      const filename = `${brand.toLowerCase()}_${h.update_type.replace(/\s+/g, '_').toLowerCase()}_${stamp}_${h.id.slice(0, 8)}.xlsx`;
+      
+      let rows: any[] = [];
+      if (h.backup_data_json) {
+        try {
+          const parsed = JSON.parse(h.backup_data_json);
+          const originals = parsed.updatedOriginals || [];
+          const inserted = parsed.insertedIds || [];
+
+          if (originals.length > 0) {
+            rows = originals.map((orig: any) => ({
+              'Update Type': h.update_type,
+              'Part No.': orig.part_no,
+              'Part Name': orig.part_name || '',
+              'Previous Value': h.update_type === 'MRP Update' ? `₹${orig.old_mrp ?? orig.mrp}` : `${orig.old_quantity ?? orig.quantity} pcs`,
+              'Applied Value': h.update_type === 'MRP Update' ? `₹${orig.new_mrp ?? orig.mrp}` : `${orig.new_quantity ?? orig.quantity} pcs`,
+              'Action': 'Updated Existing Part'
+            }));
+          }
+
+          if (inserted.length > 0) {
+            inserted.forEach((item: any) => {
+              rows.push({
+                'Update Type': h.update_type,
+                'Part No.': typeof item === 'object' ? item.part_no : item,
+                'Part Name': typeof item === 'object' ? (item.part_name || '') : '',
+                'Previous Value': 'N/A (New)',
+                'Applied Value': typeof item === 'object' ? (h.update_type === 'MRP Update' ? `₹${item.mrp}` : `${item.quantity} pcs`) : 'Added',
+                'Action': 'New Part Created'
+              });
+            });
+          }
+        } catch {
+          // If JSON parse fails, fallback to summary row
+        }
+      }
+
+      if (rows.length === 0) {
+        rows = [{
+          'Update Type': h.update_type,
+          'File Name': h.file_name,
+          'Total Rows': h.total_rows,
+          'Successful Rows': h.success_rows,
+          'Failed Rows': h.failed_rows,
+          'Uploaded By': h.created_by,
+          'Date': new Date(h.created_at).toLocaleString(),
+          'Can Undo': h.can_undo ? 'Yes' : 'No'
+        }];
+      }
+
+      const worksheet = XLSX.utils.json_to_sheet(rows);
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'Bulk Update Details');
+
+      XLSX.writeFile(workbook, filename);
+      triggerToast(`Downloaded bulk update report for ${h.file_name}!`);
+    } catch (err: any) {
+      console.error(err);
+      alert(`Could not download history log: ${err.message}`);
+    }
+  };
+
+  // Export full bulk history ledger
+  const handleDownloadAllHistory = () => {
+    try {
+      if (bulkHistory.length === 0) {
+        alert("No bulk update history to download.");
+        return;
+      }
+      const stamp = new Date().toISOString().split('T')[0];
+      const filename = `${brand.toLowerCase()}_bulk_updates_history_${stamp}.xlsx`;
+
+      const rows = bulkHistory.map((h, idx) => ({
+        '#': idx + 1,
+        'Update Type': h.update_type,
+        'File Name': h.file_name,
+        'Total Rows': h.total_rows,
+        'Success Rows': h.success_rows,
+        'Failed Rows': h.failed_rows,
+        'Uploaded By': h.created_by,
+        'Date': new Date(h.created_at).toLocaleString(),
+        'Status': h.can_undo ? 'Active (Reversible)' : 'Locked / Restored'
+      }));
+
+      const worksheet = XLSX.utils.json_to_sheet(rows);
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'Bulk History');
+
+      XLSX.writeFile(workbook, filename);
+      triggerToast(`Exported ${rows.length} bulk history logs!`);
+    } catch (err: any) {
+      console.error(err);
+      alert(`Could not export history logs: ${err.message}`);
+    }
+  };
+
+  // Generic exporter for updated data items to Excel or CSV
+  const exportItemsToExcel = (
+    itemsToExport: UpdatedDataItem[], 
+    title: string, 
+    format: 'xlsx' | 'csv' = 'xlsx'
+  ) => {
+    try {
+      if (!itemsToExport || itemsToExport.length === 0) {
+        triggerToast("No updated data rows available to export.");
+        return;
+      }
+
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const filename = `Sparezy_${brand}_Updated_Data_${title.replace(/[\s./\\]+/g, '_')}_${stamp}`;
+
+      const rows = itemsToExport.map((item, idx) => ({
+        '#': idx + 1,
+        'Brand': brand,
+        'Part Number': item.part_no,
+        'Part Name': item.part_name,
+        'HSN Code': item.hsn || '',
+        'Previous Value': item.old_value,
+        'Updated New Value': item.new_value,
+        'Update Type': item.update_type,
+        'Change Status': item.status,
+        'Updated By': user.name,
+        'Date & Time': new Date().toLocaleString()
+      }));
+
+      const worksheet = XLSX.utils.json_to_sheet(rows);
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'Updated Parts');
+
+      if (format === 'csv') {
+        XLSX.writeFile(workbook, `${filename}.csv`, { bookType: 'csv' });
+      } else {
+        XLSX.writeFile(workbook, `${filename}.xlsx`);
+      }
+      triggerToast(`Exported ${rows.length.toLocaleString()} updated parts to ${format.toUpperCase()}!`);
+    } catch (err: any) {
+      console.error(err);
+      alert(`Could not export updated data: ${err.message}`);
+    }
+  };
+
+  // Quick export of the most recent bulk update data
+  const handleExportLatestUpdatedData = (format: 'xlsx' | 'csv' = 'xlsx') => {
+    if (lastExportableUpdatedData && lastExportableUpdatedData.items.length > 0) {
+      exportItemsToExcel(
+        lastExportableUpdatedData.items, 
+        `${lastExportableUpdatedData.type}_Batch`, 
+        format
+      );
+      return;
+    }
+
+    if (bulkHistory.length > 0) {
+      handleDownloadHistoryLog(bulkHistory[0]);
+      return;
+    }
+
+    triggerToast("No bulk updates found yet. You can download current inventory to edit & update.");
+  };
+
   const handleApplyBulkUpdates = async () => {
     if (isApplying) return;
     setIsApplying(true);
     setUpdateProgress(0);
     setUpdateStatusMessage(`Initiating bulk ${updateType} update...`);
     try {
+      let appliedItems: UpdatedDataItem[] = [];
+
       if (updateType === 'MRP') {
         if (parsedMRPs.length === 0) return;
+
+        appliedItems = parsedMRPs.map(row => ({
+          part_no: row.part_no,
+          part_name: row.part_name || '',
+          hsn: row.hsn || '',
+          old_value: row.current_mrp !== undefined ? `₹${row.current_mrp.toFixed(2)}` : 'N/A (New Part)',
+          new_value: `₹${row.mrp.toFixed(2)}`,
+          update_type: 'MRP Price Overwrite',
+          status: row.matched 
+            ? (row.is_archived ? 'Archived (Kept Archived)' : 'Active Part Overwritten') 
+            : 'New Part Added (Archived - 0 Qty)'
+        }));
         
         const payload = parsedMRPs.map(row => ({
           part_no: row.part_no,
@@ -423,6 +712,18 @@ export default function BulkUpdateModule({ brand, user }: BulkUpdateModuleProps)
         setParsedMRPs([]);
       } else {
         if (parsedStocks.length === 0) return;
+
+        appliedItems = parsedStocks.map(row => ({
+          part_no: row.part_no,
+          part_name: row.part_name || '',
+          hsn: row.hsn || '',
+          old_value: row.current_qty !== undefined ? `${row.current_qty} pcs` : 'N/A (New Part)',
+          new_value: `${row.quantity} pcs`,
+          update_type: 'Inventory Stock Overwrite',
+          status: row.matched 
+            ? (row.is_archived ? 'Unarchived & Restocked' : 'Existing Stock Overwritten') 
+            : 'New Part Added (Active)'
+        }));
 
         const payload = parsedStocks.map(row => ({
           part_no: row.part_no,
@@ -445,7 +746,16 @@ export default function BulkUpdateModule({ brand, user }: BulkUpdateModuleProps)
 
       setParsedLoaded(false);
       refreshComponentData();
-      triggerToast(`Bulk ${updateType} update committed to database schema successfully!`);
+
+      const completedBatch = {
+        type: updateType,
+        fileName: fileName || `${updateType}_Update.xlsx`,
+        items: appliedItems
+      };
+      setCompletedUpdateModal(completedBatch);
+      setLastExportableUpdatedData(completedBatch);
+
+      triggerToast(`Bulk ${updateType} update committed to database! Export updated data ready.`);
     } catch (err: any) {
       console.error(err);
       alert(`Bulk update failed: ${err.message || 'Check database permissions or schema connectivity.'}`);
@@ -565,15 +875,30 @@ export default function BulkUpdateModule({ brand, user }: BulkUpdateModuleProps)
         </div>
       )}
 
-      {/* Headline */}
-      <div>
-        <h2 className="text-xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
-          <FileSpreadsheet className="w-5 h-5 text-indigo-650" />
-          Bulk Excel Updates &amp; Revert Ledger ({brand})
-        </h2>
-        <p className="text-sm text-slate-500">
-          Upload bulk stock sheets or complete price adjustment templates. All uploads include single-click undo.
-        </p>
+      {/* Headline & Quick Export Action */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
+            <FileSpreadsheet className="w-5 h-5 text-indigo-650" />
+            Bulk Excel Updates &amp; Revert Ledger ({brand})
+          </h2>
+          <p className="text-sm text-slate-500">
+            Upload bulk stock sheets or complete price adjustment templates. All uploads include single-click undo.
+          </p>
+        </div>
+
+        {/* Global Action: Export Updated Data */}
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => handleExportLatestUpdatedData('xlsx')}
+            className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition flex items-center gap-2 shadow-xs cursor-pointer active:scale-95"
+            title="Export all data from the latest bulk update as Excel spreadsheet"
+          >
+            <Download className="w-4 h-4" />
+            <span>Export Updated Data (.xlsx)</span>
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -650,16 +975,16 @@ export default function BulkUpdateModule({ brand, user }: BulkUpdateModuleProps)
               </div>
 
               {/* Downloadable templates */}
-              <div className="bg-emerald-50/60 rounded-2xl p-4 border border-emerald-150 flex flex-col justify-between">
+              <div className="bg-emerald-50/60 rounded-2xl p-4 border border-emerald-150 flex flex-col justify-between space-y-3">
                 <div>
                   <h4 className="text-emerald-950 font-bold text-xs flex items-center gap-1">
                     <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
-                    Download Sample Excel Workbook
+                    Download Bulk Update Excel Sheets
                   </h4>
                   <p className="text-[11px] text-slate-550 leading-relaxed mt-1.5">
-                    Download a pre-formatted Excel workbook containing correct headers: <span className="font-bold font-mono text-[9.5px] bg-white px-1.5 py-0.5 rounded border border-emerald-200 text-emerald-800">
+                    Download an Excel sheet formatted with required headers: <span className="font-bold font-mono text-[9.5px] bg-white px-1.5 py-0.5 rounded border border-emerald-200 text-emerald-800">
                       {updateType === 'MRP' ? 'PART NO., PART NAME, HSN, MRP' : 'PART NO., PART NAME, HSN, QUANTITY'}
-                    </span>. You can edit this sample file and drop it here to sync instantly.
+                    </span>. You can download all your existing parts with current values pre-filled, or a blank template.
                   </p>
                   {updateType === 'Stock' ? (
                     <p className="text-[10.5px] text-emerald-900 mt-2 font-medium bg-emerald-100/60 px-2.5 py-1.5 rounded-lg leading-relaxed border border-emerald-200/60">
@@ -672,14 +997,27 @@ export default function BulkUpdateModule({ brand, user }: BulkUpdateModuleProps)
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleDownloadSample}
-                  className="w-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black py-2 rounded-xl mt-4 cursor-pointer text-center flex items-center justify-center gap-1.5 transition active:scale-[0.98] shadow-sm"
-                >
-                  <FileSpreadsheet className="w-4 h-4" />
-                  Download Sample excel Template
-                </button>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleDownloadCurrentInventory}
+                    className="w-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-2.5 px-3 rounded-xl cursor-pointer text-center flex items-center justify-center gap-1.5 transition active:scale-[0.98] shadow-sm"
+                    title="Download complete current inventory list with all parts pre-filled for bulk update"
+                  >
+                    <Download className="w-4 h-4 shrink-0" />
+                    <span>Download Current Inventory (.xlsx)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleDownloadSample}
+                    className="w-full bg-white hover:bg-slate-50 text-slate-700 border border-emerald-300 text-xs font-semibold py-2.5 px-3 rounded-xl cursor-pointer text-center flex items-center justify-center gap-1.5 transition active:scale-[0.98]"
+                    title="Download a clean sample template with column headers and 3 example rows"
+                  >
+                    <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>Download Sample Template (.xlsx)</span>
+                  </button>
+                </div>
               </div>
 
             </div>
@@ -696,7 +1034,18 @@ export default function BulkUpdateModule({ brand, user }: BulkUpdateModuleProps)
             <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-4">
               <div className="flex justify-between items-center border-b border-slate-200 pb-3">
                 <div>
-                  <h3 className="font-bold text-slate-900 text-sm">Bulk Sheet matched preview</h3>
+                  <div className="flex items-center gap-2">
+                    <h3 className="font-bold text-slate-900 text-sm">Bulk Sheet matched preview</h3>
+                    <button
+                      type="button"
+                      onClick={handleDownloadPreview}
+                      className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-[10px] font-bold flex items-center gap-1 transition cursor-pointer"
+                      title="Download matched preview as Excel file"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>Download Preview (.xlsx)</span>
+                    </button>
+                  </div>
                   <p className="text-xs text-slate-400">Please audit calculated columns below before committing.</p>
                 </div>
 
@@ -871,7 +1220,20 @@ export default function BulkUpdateModule({ brand, user }: BulkUpdateModuleProps)
           <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4">
             <h3 className="font-bold text-slate-800 text-xs uppercase tracking-wide flex items-center justify-between">
               <span>Bulk History Logs</span>
-              <span className="text-[10px] text-slate-400">Allows Undo Reverts</span>
+              <div className="flex items-center gap-1.5">
+                {bulkHistory.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleDownloadAllHistory}
+                    className="text-[10px] bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold px-2 py-0.5 rounded-md flex items-center gap-1 transition cursor-pointer"
+                    title="Export all bulk update history records to Excel"
+                  >
+                    <Download className="w-2.5 h-2.5" />
+                    <span>Export All</span>
+                  </button>
+                )}
+                <span className="text-[10px] text-slate-400">Allows Undo Reverts</span>
+              </div>
             </h3>
 
             <div className="divide-y divide-slate-100 space-y-3.5 max-h-[70vh] overflow-y-auto">
@@ -887,19 +1249,31 @@ export default function BulkUpdateModule({ brand, user }: BulkUpdateModuleProps)
                     <p>Success rows: {h.success_rows} | Failed: {h.failed_rows}</p>
                   </div>
 
-                  <div className="flex justify-between items-baseline pt-1.5">
-                    <span className="text-[10px] text-slate-400">Uploaded by: {h.created_by}</span>
+                  <div className="flex justify-between items-center pt-1.5 gap-2">
+                    <span className="text-[10px] text-slate-400 truncate">Uploaded by: {h.created_by}</span>
                     
-                    {h.can_undo ? (
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <button
-                        onClick={() => handleUndoAction(h.id)}
-                        className="bg-red-50 hover:bg-red-650 hover:text-white text-red-600 border border-red-150 rounded px-2 py-0.5 text-[10px] font-bold cursor-pointer transition active:scale-95"
+                        type="button"
+                        onClick={() => handleDownloadHistoryLog(h)}
+                        className="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded px-2 py-0.5 text-[10px] font-bold cursor-pointer transition flex items-center gap-1"
+                        title="Download detailed Excel report of this bulk update"
                       >
-                        Undo overrite
+                        <Download className="w-2.5 h-2.5" />
+                        <span>Excel</span>
                       </button>
-                    ) : (
-                      <span className="text-slate-400 italic text-[10px]">Restored / Locked</span>
-                    )}
+
+                      {h.can_undo ? (
+                        <button
+                          onClick={() => handleUndoAction(h.id)}
+                          className="bg-red-50 hover:bg-red-650 hover:text-white text-red-600 border border-red-150 rounded px-2 py-0.5 text-[10px] font-bold cursor-pointer transition active:scale-95"
+                        >
+                          Undo overwrite
+                        </button>
+                      ) : (
+                        <span className="text-slate-400 italic text-[10px]">Restored / Locked</span>
+                      )}
+                    </div>
                   </div>
 
                 </div>
@@ -1026,6 +1400,104 @@ export default function BulkUpdateModule({ brand, user }: BulkUpdateModuleProps)
               Please do not close or reload this browser tab while updates are in progress.
             </p>
 
+          </div>
+        </div>
+      )}
+
+      {/* Completed Update Modal - Immediate Export of Updated Data */}
+      {completedUpdateModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl p-6 sm:p-7 max-w-xl w-full space-y-5 animate-in fade-in zoom-in-95 duration-200">
+            <div className="flex items-start justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center shrink-0">
+                  <CheckCircle className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="font-extrabold text-slate-900 text-base">
+                    Bulk {completedUpdateModal.type} Update Successfully Applied!
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {completedUpdateModal.items.length.toLocaleString()} parts updated from <span className="font-mono font-semibold text-slate-700">{completedUpdateModal.fileName}</span>
+                  </p>
+                </div>
+              </div>
+              <button 
+                onClick={() => setCompletedUpdateModal(null)}
+                className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100 transition cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Quick Summary Box */}
+            <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-2xl p-3.5 flex items-center justify-between text-xs text-emerald-950">
+              <div className="space-y-0.5">
+                <span className="font-bold">Database Synchronized: </span>
+                <span>All changes are live in {brand} inventory ledger.</span>
+              </div>
+              <span className="bg-emerald-600 text-white font-black text-xs px-2.5 py-1 rounded-lg shrink-0">
+                {completedUpdateModal.items.length} parts
+              </span>
+            </div>
+
+            {/* Preview of Updated Items (scrollable) */}
+            <div className="border border-slate-200 rounded-xl overflow-hidden max-h-48 overflow-y-auto">
+              <table className="w-full text-left text-xs divide-y divide-slate-100">
+                <thead className="bg-slate-50 text-[10px] uppercase font-bold text-slate-500 sticky top-0">
+                  <tr>
+                    <th className="p-2.5">Part No.</th>
+                    <th className="p-2.5">Part Name</th>
+                    <th className="p-2.5 text-right">Previous</th>
+                    <th className="p-2.5 text-right">Updated Value</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 font-medium">
+                  {completedUpdateModal.items.slice(0, 20).map((it, idx) => (
+                    <tr key={idx} className="hover:bg-slate-50/60">
+                      <td className="p-2.5 font-mono font-bold text-slate-900">{it.part_no}</td>
+                      <td className="p-2.5 text-slate-700 truncate max-w-[180px]">{it.part_name}</td>
+                      <td className="p-2.5 text-right text-slate-400 line-through">{it.old_value}</td>
+                      <td className="p-2.5 text-right font-bold text-emerald-700">{it.new_value}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {completedUpdateModal.items.length > 20 && (
+              <p className="text-[11px] text-slate-400 text-center italic">
+                Showing 20 of {completedUpdateModal.items.length} updated parts. Export file below contains the full dataset.
+              </p>
+            )}
+
+            {/* Action buttons */}
+            <div className="flex flex-col sm:flex-row items-center gap-2.5 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => exportItemsToExcel(completedUpdateModal.items, completedUpdateModal.type, 'xlsx')}
+                className="w-full sm:flex-1 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-2.5 px-4 rounded-xl flex items-center justify-center gap-2 transition shadow-xs cursor-pointer active:scale-95"
+              >
+                <Download className="w-4 h-4" />
+                <span>Export Updated Data (.xlsx)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => exportItemsToExcel(completedUpdateModal.items, completedUpdateModal.type, 'csv')}
+                className="w-full sm:w-auto bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold py-2.5 px-3.5 rounded-xl flex items-center justify-center gap-1.5 transition cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export CSV</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setCompletedUpdateModal(null)}
+                className="w-full sm:w-auto px-4 py-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
           </div>
         </div>
       )}

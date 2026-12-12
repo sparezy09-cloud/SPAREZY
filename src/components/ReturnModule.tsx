@@ -349,14 +349,14 @@ export default function ReturnModule({ brand, user }: ReturnModuleProps) {
   };
 
   // Execute actual return in database
-  const handleConfirmReturn = async () => {
+  const handleConfirmReturn = () => {
     if (!confirmModalData || isProcessing) return;
 
     setIsProcessing(true);
     try {
       const { sale, item, qtyToReturn, refundAmount } = confirmModalData;
 
-      await db.processReturn(
+      db.processReturn(
         brand,
         sale.id,
         item.id,

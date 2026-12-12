@@ -1,21 +1,10 @@
 import { supabase, isSupabaseConfigured } from './lib/supabaseClient';
 import { idbStore } from './lib/idbStore';
 import { egressTracker } from './lib/egressTracker';
-import {
-  analyzeHistoricalSalesIntegrity,
-  buildDatabaseBackupSnapshot,
-  executeApprovedRecovery,
-  fetchAllPaginatedFromSupabase,
-  fetchFullReconciliationDataset,
-  type FullReconciliationDataset,
-  type RecoveryExecutionResult,
-  type RecoveryStorageAdapter,
-} from './lib/stockReconciliation';
 import { 
   User, InventoryItem, Customer, Sale, SaleItem, ReturnRecord, 
   Purchase, PurchaseItem, BulkUpdateHistory, MRPHistory, TransactionLog, PartInventoryEdit, Brand, CustomerCategory, PaymentStatus, UserRole,
-  ScanSource, CustomerLedgerEntry, OrderRequest, StaffAttendance, PaymentType, DailyCashHandover, Estimate, EstimateItem,
-  InventoryMovement, StockReconciliationRun, StockReconciliationEntry, ReconciliationScanReport, DatabaseBackupSnapshot
+  ScanSource, CustomerLedgerEntry, OrderRequest, StaffAttendance, PaymentType, DailyCashHandover, Estimate, EstimateItem
 } from './types';
 
 // Storage keys for active preferences and local storage fallback
@@ -78,8 +67,6 @@ let cache = {
   daily_handovers: [] as DailyCashHandover[],
   transaction_logs: [] as TransactionLog[],
   estimates: [] as Estimate[],
-  reconciliation_runs: [] as StockReconciliationRun[],
-  reconciliation_entries: [] as StockReconciliationEntry[],
   hyundai: {
     inventory: [] as InventoryItem[],
     sales: [] as Sale[],
@@ -89,7 +76,6 @@ let cache = {
     purchase_items: [] as PurchaseItem[],
     bulk_update_history: [] as BulkUpdateHistory[],
     mrp_history: [] as MRPHistory[],
-    inventory_movements: [] as InventoryMovement[],
   },
   mahindra: {
     inventory: [] as InventoryItem[],
@@ -100,7 +86,6 @@ let cache = {
     purchase_items: [] as PurchaseItem[],
     bulk_update_history: [] as BulkUpdateHistory[],
     mrp_history: [] as MRPHistory[],
-    inventory_movements: [] as InventoryMovement[],
   }
 };
 
@@ -2868,94 +2853,58 @@ export const db = {
     const inventory = cache[b].inventory;
     const saleId = uuid();
     const saleItemsList = cache[b].sale_items;
-    const nowIso = new Date().toISOString();
-
-    if (!items || items.length === 0) {
-      throw new Error('Cannot create an invoice with zero line items.');
-    }
-
-    // Generate collision-free invoice number
-    let maxExistingSeq = 1000;
-    const existingInvNos = new Set<string>();
-    for (const s of cache[b].sales) {
-      if (s.invoice_no) {
-        existingInvNos.add(s.invoice_no.trim().toUpperCase());
-        const m = s.invoice_no.match(/(\d+)$/);
-        if (m) {
-          const parsed = Number(m[1]);
-          if (parsed >= 1000 && parsed < 9999999 && parsed > maxExistingSeq) {
-            maxExistingSeq = parsed;
-          }
-        }
-      }
-    }
-    let nextSeq = Math.max(cache[b].sales.length + 1001, maxExistingSeq + 1);
-    let invoiceNo = customInvoiceNo?.trim() || `INV-${b.slice(0, 3).toUpperCase()}-${nextSeq}`;
-    while (!customInvoiceNo && existingInvNos.has(invoiceNo.toUpperCase())) {
-      nextSeq += 1;
-      invoiceNo = `INV-${b.slice(0, 3).toUpperCase()}-${nextSeq}`;
-    }
+    
+    // Auto-generate human-readable invoice number if not provided
+    const nextInvSeq = cache[b].sales.length + 1001;
+    const invoiceNo = customInvoiceNo?.trim() || `INV-${b.slice(0, 3).toUpperCase()}-${nextInvSeq}`;
 
     let subtotal = 0;
     const itemsToSave: SaleItem[] = [];
-    const stagedInvChanges: {
-      invItem: InventoryItem;
-      prevSnapshot: { quantity: number; is_active: boolean; archived_at: string | null; updated_at: string };
-      nextQuantity: number;
-      deductQty: number;
-    }[] = [];
-
-    // Aggregate requested qty per part to prevent same-part multi-line oversell
-    const requestedPerPart = new Map<string, number>();
+    
     for (const shopItem of items) {
-      if (!shopItem.quantity || shopItem.quantity <= 0) {
-        throw new Error(`Invalid quantity for Part No ${shopItem.part_no}.`);
-      }
-      const key = shopItem.part_no.trim().toLowerCase();
-      requestedPerPart.set(key, (requestedPerPart.get(key) || 0) + shopItem.quantity);
-    }
-
-    for (const shopItem of items) {
-      const key = shopItem.part_no.trim().toLowerCase();
-      const invItem = inventory.find(inv => inv.part_no.trim().toLowerCase() === key);
-      if (!invItem) {
+      const invIdx = inventory.findIndex(inv => inv.part_no.trim().toLowerCase() === shopItem.part_no.trim().toLowerCase());
+      if (invIdx === -1) {
         throw new Error(`Part number ${shopItem.part_no} not found in inventory.`);
       }
-
-      const totalReqForPart = requestedPerPart.get(key) || shopItem.quantity;
-      if (invItem.quantity < totalReqForPart) {
-        throw new Error(`Insufficient stock for Part No ${invItem.part_no}. Available: ${invItem.quantity}, Requested: ${totalReqForPart}`);
+      
+      const invItem = inventory[invIdx];
+      
+      if (!invItem.is_active) {
+        invItem.is_active = true;
+        invItem.archived_at = null;
       }
-
-      const alreadyStaged = stagedInvChanges.find(s => s.invItem.id === invItem.id);
-      if (alreadyStaged) {
-        alreadyStaged.nextQuantity -= shopItem.quantity;
-        alreadyStaged.deductQty += shopItem.quantity;
-      } else {
-        stagedInvChanges.push({
-          invItem,
-          prevSnapshot: {
-            quantity: invItem.quantity,
-            is_active: invItem.is_active,
-            archived_at: invItem.archived_at,
-            updated_at: invItem.updated_at,
-          },
-          nextQuantity: invItem.quantity - shopItem.quantity,
-          deductQty: shopItem.quantity,
-        });
+      
+      if (invItem.quantity < shopItem.quantity) {
+        throw new Error(`Insufficient stock for Part No ${invItem.part_no}. Available: ${invItem.quantity}, Requested: ${shopItem.quantity}`);
       }
-
+      
+      invItem.quantity -= shopItem.quantity;
+      invItem.updated_at = new Date().toISOString();
+      
+      if (isSupabaseConfigured && supabase) {
+        const { error: invErr } = await supabase.schema(b).from('inventory').update({
+          quantity: invItem.quantity,
+          is_active: invItem.is_active,
+          archived_at: invItem.archived_at,
+          updated_at: invItem.updated_at
+        }).eq('id', invItem.id);
+        if (invErr) {
+          throw new Error(`Failed to update inventory stock in database: ${invErr.message}`);
+        }
+      }
+      
       const partMrp = shopItem.mrp !== undefined ? shopItem.mrp : invItem.mrp;
       const isNetPrice = Boolean(shopItem.is_net_price);
       const effectivePrice = isNetPrice && shopItem.net_price !== undefined ? shopItem.net_price : partMrp;
       const itemSubtotal = effectivePrice * shopItem.quantity;
+      // Net price parts do not have further item discount
       const effectiveDiscountPct = isNetPrice ? 0 : shopItem.discount_percentage;
       const disAmount = itemSubtotal * (effectiveDiscountPct / 100);
-      const finalAmount = Number((itemSubtotal - disAmount).toFixed(2));
-
+      const finalAmount = itemSubtotal - disAmount;
+      
       subtotal += finalAmount;
-
-      itemsToSave.push({
+      
+      const saleItem: SaleItem = {
         id: uuid(),
         sale_id: saleId,
         part_no: invItem.part_no,
@@ -2967,43 +2916,49 @@ export const db = {
         discount_percentage: effectiveDiscountPct,
         final_amount: finalAmount,
         returned_quantity: 0,
-        created_at: nowIso
-      });
+        created_at: new Date().toISOString()
+      };
+      
+      itemsToSave.push(saleItem);
     }
-
-    subtotal = Number(subtotal.toFixed(2));
-    const discountAmount = Number((subtotal * (discountPercentage / 100)).toFixed(2));
-    const totalAmount = Number(Math.max(0, subtotal - discountAmount).toFixed(2));
-
+    
+    if (!isSupabaseConfigured) {
+      localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(inventory));
+    }
+    
+    const discountAmount = subtotal * (discountPercentage / 100);
+    const totalAmount = subtotal - discountAmount;
+    
     let calculatedPaid = totalAmount;
     let calculatedPending = 0;
-    let resolvedPaymentStatus: PaymentStatus = paymentStatus;
-
+    let resolvedPaymentStatus: PaymentStatus = 'Paid';
+    
     if (paymentType === 'Payment Pending') {
       calculatedPaid = 0;
       calculatedPending = totalAmount;
       resolvedPaymentStatus = 'Pending';
     } else if (paymentType === 'Half Payment') {
       calculatedPaid = Math.round(totalAmount / 2);
-      calculatedPending = Number((totalAmount - calculatedPaid).toFixed(2));
+      calculatedPending = totalAmount - calculatedPaid;
       resolvedPaymentStatus = 'Custom Amount';
     } else if (paymentType === 'Custom Payment') {
-      calculatedPaid = Math.min(totalAmount, Math.max(0, paidAmount));
-      calculatedPending = Number(Math.max(0, totalAmount - calculatedPaid).toFixed(2));
+      calculatedPaid = paidAmount;
+      calculatedPending = Math.max(0, totalAmount - paidAmount);
       resolvedPaymentStatus = calculatedPending === 0 ? 'Paid' : (calculatedPaid === 0 ? 'Pending' : 'Custom Amount');
     } else {
+      // UPI or Cash: Full paid
       calculatedPaid = totalAmount;
       calculatedPending = 0;
       resolvedPaymentStatus = 'Paid';
     }
-
+    
     const sale: Sale = {
       id: saleId,
       invoice_no: invoiceNo,
       customer_id: customerId,
       customer_name: customerName,
       customer_category: customerCategory,
-      sale_date: nowIso,
+      sale_date: new Date().toISOString(),
       subtotal,
       discount_percentage: discountPercentage,
       discount_amount: discountAmount,
@@ -3016,10 +2971,50 @@ export const db = {
       returned_items_count: 0,
       created_by: user.name,
       created_by_role: user.role,
-      created_at: nowIso,
+      created_at: new Date().toISOString(),
       items: itemsToSave
     };
+    
+    cache[b].sales.unshift(sale);
+    saleItemsList.push(...itemsToSave);
+    
+    if (isSupabaseConfigured && supabase) {
+      const { error: saleErr } = await supabase.schema(b).from('sales').insert({
+        id: sale.id,
+        invoice_no: sale.invoice_no,
+        customer_id: sale.customer_id,
+        customer_name: sale.customer_name,
+        customer_category: sale.customer_category,
+        sale_date: sale.sale_date,
+        subtotal: sale.subtotal,
+        discount_percentage: sale.discount_percentage,
+        discount_amount: sale.discount_amount,
+        total_amount: sale.total_amount,
+        payment_type: sale.payment_type,
+        payment_status: sale.payment_status,
+        paid_amount: sale.paid_amount,
+        pending_amount: sale.pending_amount,
+        has_return: false,
+        returned_items_count: 0,
+        created_by: sale.created_by,
+        created_at: sale.created_at
+      });
+      if (saleErr) {
+        console.error("❌ Error inserting sale into Supabase:", saleErr);
+        cache[b].sales.shift();
+        throw new Error(`Failed to save invoice in database: ${saleErr.message}`);
+      }
+      
+      const { error: itemsErr } = await supabase.schema(b).from('sale_items').insert(itemsToSave);
+      if (itemsErr) {
+        console.error("❌ Error inserting sale items into Supabase:", itemsErr);
+      }
+    } else {
+      localStorage.setItem(`sparezy_schema_${b}_sales`, JSON.stringify(cache[b].sales));
+      localStorage.setItem(`sparezy_schema_${b}_sale_items`, JSON.stringify(saleItemsList));
+    }
 
+    // Auto-record sale in Khatabook Customer Ledger (Debit for the bill)
     const billLedgerEntry: CustomerLedgerEntry = {
       id: uuid(),
       customer_id: customerId,
@@ -3031,266 +3026,43 @@ export const db = {
       debit: totalAmount,
       credit: 0,
       balance: 0,
-      notes: `Sale Bill ${invoiceNo} (${itemsToSave.length} items)`,
+      notes: `Sale Bill ${invoiceNo} (${items.length} items)`,
       created_by: user.name,
       created_at: sale.created_at
     };
+    cache.customer_ledger.unshift(billLedgerEntry);
 
-    const payLedgerEntry: CustomerLedgerEntry | null = calculatedPaid > 0 ? {
-      id: uuid(),
-      customer_id: customerId,
-      customer_name: customerName,
-      brand,
-      date: sale.sale_date,
-      entry_type: 'Payment Received',
-      reference_no: invoiceNo,
-      debit: 0,
-      credit: calculatedPaid,
-      balance: 0,
-      payment_mode: paymentType === 'UPI' ? 'UPI' : (paymentType === 'Cash' ? 'Cash' : 'Mixed'),
-      notes: `Payment received (${paymentType}) for ${invoiceNo}`,
-      created_by: user.name,
-      created_at: new Date(Date.now() + 100).toISOString()
-    } : null;
+    // If customer paid part or full amount, record payment in Khatabook ledger (Credit)
+    if (calculatedPaid > 0) {
+      const payLedgerEntry: CustomerLedgerEntry = {
+        id: uuid(),
+        customer_id: customerId,
+        customer_name: customerName,
+        brand,
+        date: sale.sale_date,
+        entry_type: 'Payment Received',
+        reference_no: invoiceNo,
+        debit: 0,
+        credit: calculatedPaid,
+        balance: 0,
+        payment_mode: paymentType === 'UPI' ? 'UPI' : (paymentType === 'Cash' ? 'Cash' : 'Mixed'),
+        notes: `Payment received (${paymentType}) for ${invoiceNo}`,
+        created_by: user.name,
+        created_at: new Date(Date.now() + 100).toISOString()
+      };
+      cache.customer_ledger.unshift(payLedgerEntry);
+    }
 
     if (isSupabaseConfigured && supabase) {
-      // 1. Attempt single atomic Postgres transaction RPC first
-      let usedAtomicRpc = false;
-      let confirmedSale: Sale = sale;
-
-      const { data: rpcData, error: rpcErr } = await supabase.rpc('create_sale_atomic', {
-        p_brand: b,
-        p_sale: {
-          id: sale.id,
-          invoice_no: sale.invoice_no,
-          customer_id: sale.customer_id,
-          customer_name: sale.customer_name,
-          customer_category: sale.customer_category,
-          sale_date: sale.sale_date,
-          subtotal: sale.subtotal,
-          discount_percentage: sale.discount_percentage,
-          discount_amount: sale.discount_amount,
-          total_amount: sale.total_amount,
-          payment_type: sale.payment_type,
-          payment_status: sale.payment_status,
-          paid_amount: sale.paid_amount,
-          pending_amount: sale.pending_amount,
-          created_at: sale.created_at,
-        },
-        p_items: itemsToSave,
-        p_user_id: user.id,
-        p_user_name: user.name,
-        p_user_role: user.role,
-      });
-
-      if (!rpcErr && rpcData) {
-        usedAtomicRpc = true;
-        confirmedSale = scrubRow(rpcData) as Sale;
-        if (Array.isArray(confirmedSale.items)) {
-          confirmedSale.items = confirmedSale.items.map(scrubRow) as SaleItem[];
-        }
-      } else if (rpcErr) {
-        const rpcMsg = (rpcErr.message || '').toLowerCase();
-        const isMissingRpc =
-          rpcErr.code === 'PGRST202' ||
-          rpcErr.code === '42883' ||
-          rpcMsg.includes('could not find the function') ||
-          rpcMsg.includes('does not exist');
-        if (!isMissingRpc) {
-          throw new Error(`Atomic sale transaction failed: ${rpcErr.message}`);
-        }
+      supabase.from('customer_ledger').insert(billLedgerEntry).then();
+      if (calculatedPaid > 0) {
+        const payLedger = cache.customer_ledger[0];
+        supabase.from('customer_ledger').insert(payLedger).then();
       }
-
-      if (!usedAtomicRpc) {
-        // Fallback when SQL atomic RPC hasn't been deployed yet:
-        // Execute DB writes with strict rollback on ANY failure (never swallow sale_items errors).
-        const appliedInvRollbacks: typeof stagedInvChanges = [];
-        let insertedSaleHeader = false;
-
-        try {
-          for (const st of stagedInvChanges) {
-            const { error: invErr } = await supabase.schema(b).from('inventory').update({
-              quantity: st.nextQuantity,
-              is_active: true,
-              archived_at: null,
-              updated_at: nowIso,
-            }).eq('id', st.invItem.id);
-            if (invErr) {
-              throw new Error(`Failed to update stock for ${st.invItem.part_no}: ${invErr.message}`);
-            }
-            appliedInvRollbacks.push(st);
-          }
-
-          const saleInsertPayload: Record<string, any> = {
-            id: sale.id,
-            invoice_no: sale.invoice_no,
-            customer_id: sale.customer_id,
-            customer_name: sale.customer_name,
-            customer_category: sale.customer_category,
-            sale_date: sale.sale_date,
-            subtotal: sale.subtotal,
-            discount_percentage: sale.discount_percentage,
-            discount_amount: sale.discount_amount,
-            total_amount: sale.total_amount,
-            payment_type: sale.payment_type,
-            payment_status: sale.payment_status,
-            paid_amount: sale.paid_amount,
-            pending_amount: sale.pending_amount,
-            has_return: false,
-            returned_items_count: 0,
-            created_by: sale.created_by,
-            created_by_role: sale.created_by_role,
-            created_at: sale.created_at,
-          };
-
-          let { error: saleErr } = await supabase.schema(b).from('sales').insert(saleInsertPayload);
-          if (saleErr && saleErr.code === '42703') {
-            // Backward compatibility if created_by_role column not migrated yet
-            const { created_by_role: _omitted, ...legacyPayload } = saleInsertPayload;
-            const retryRes = await supabase.schema(b).from('sales').insert(legacyPayload);
-            saleErr = retryRes.error;
-          }
-          if (saleErr) {
-            throw new Error(`Failed to save invoice header: ${saleErr.message}`);
-          }
-          insertedSaleHeader = true;
-
-          const { error: itemsErr } = await supabase.schema(b).from('sale_items').insert(itemsToSave);
-          if (itemsErr) {
-            throw new Error(`Failed to save invoice line items (${itemsErr.message}). Rolling back sale & inventory.`);
-          }
-
-          // Record inventory movements if table exists
-          try {
-            const movementRows = itemsToSave.map((it) => {
-              const st = stagedInvChanges.find(s => s.invItem.part_no.trim().toLowerCase() === it.part_no.trim().toLowerCase());
-              return {
-                part_id: st?.invItem.id || null,
-                part_no: it.part_no,
-                part_name: it.part_name,
-                movement_type: 'sale',
-                quantity_change: -it.quantity,
-                quantity_before: st?.prevSnapshot.quantity ?? null,
-                quantity_after: st ? st.nextQuantity : null,
-                reference_type: 'sale',
-                reference_id: sale.id,
-                reference_item_id: it.id,
-                operation_id: sale.id,
-                created_by: user.name,
-                created_by_role: user.role,
-                notes: `Sale deduction for ${invoiceNo}`,
-                created_at: nowIso,
-              };
-            });
-            await supabase.schema(b).from('inventory_movements').insert(movementRows);
-          } catch {
-            // Optional if migration hasn't created inventory_movements yet
-          }
-
-          await supabase.from('customer_ledger').insert(billLedgerEntry);
-          if (payLedgerEntry) {
-            await supabase.from('customer_ledger').insert(payLedgerEntry);
-          }
-
-          db.logTransaction(
-            user.id,
-            user.name,
-            'Create Sale',
-            'Sales',
-            `Created invoice ${invoiceNo} for ${customerName} (₹${totalAmount.toFixed(2)}, Mode: ${paymentType})`,
-            null,
-            sale
-          );
-        } catch (txErr: any) {
-          // Best-effort atomic rollback
-          if (insertedSaleHeader) {
-            await supabase.schema(b).from('sale_items').delete().eq('sale_id', sale.id);
-            await supabase.schema(b).from('sales').delete().eq('id', sale.id);
-          }
-          for (const rb of appliedInvRollbacks) {
-            await supabase.schema(b).from('inventory').update({
-              quantity: rb.prevSnapshot.quantity,
-              is_active: rb.prevSnapshot.is_active,
-              archived_at: rb.prevSnapshot.archived_at,
-              updated_at: rb.prevSnapshot.updated_at,
-            }).eq('id', rb.invItem.id);
-          }
-          throw txErr;
-        }
-      } else {
-        // Refresh local log entry cache when atomic RPC wrote transaction_logs on server
-        const rpcLog: TransactionLog = {
-          id: uuid(),
-          user_id: user.id,
-          user_name: user.name,
-          action_type: 'Create Sale',
-          module_name: 'Sales',
-          description: `Created invoice ${confirmedSale.invoice_no} for ${customerName} (₹${totalAmount.toFixed(2)}, Mode: ${paymentType})`,
-          old_data: null,
-          new_data: JSON.stringify(confirmedSale),
-          created_at: nowIso,
-        };
-        cache.transaction_logs.unshift(rpcLog);
-      }
-
-      // Commit confirmed state into memory cache only AFTER DB succeeded
-      for (const st of stagedInvChanges) {
-        st.invItem.quantity = st.nextQuantity;
-        st.invItem.is_active = true;
-        st.invItem.archived_at = null;
-        st.invItem.updated_at = nowIso;
-      }
-      const savedItems = confirmedSale.items && confirmedSale.items.length > 0 ? confirmedSale.items : itemsToSave;
-      cache[b].sales.unshift(confirmedSale);
-      saleItemsList.push(...savedItems);
-      cache.customer_ledger.unshift(billLedgerEntry);
-      if (payLedgerEntry) cache.customer_ledger.unshift(payLedgerEntry);
-
-      idbStore.set('cache_partitions', `${b}_inventory`, cache[b].inventory);
-      idbStore.set('cache_partitions', `${b}_sales`, cache[b].sales);
-      idbStore.set('cache_partitions', `${b}_sale_items`, cache[b].sale_items);
-
-      lastBrandFetchTime[b] = 0;
-      db.notify();
-      return confirmedSale;
+    } else {
+      localStorage.setItem(KEY_LEDGER, JSON.stringify(cache.customer_ledger));
     }
-
-    // Offline / localStorage mode: commit after all validations passed
-    for (const st of stagedInvChanges) {
-      st.invItem.quantity = st.nextQuantity;
-      st.invItem.is_active = true;
-      st.invItem.archived_at = null;
-      st.invItem.updated_at = nowIso;
-      cache[b].inventory_movements.unshift({
-        id: uuid(),
-        brand,
-        part_id: st.invItem.id,
-        part_no: st.invItem.part_no,
-        part_name: st.invItem.part_name,
-        movement_type: 'sale',
-        quantity_change: -st.deductQty,
-        quantity_before: st.prevSnapshot.quantity,
-        quantity_after: st.nextQuantity,
-        reference_type: 'sale',
-        reference_id: sale.id,
-        reference_item_id: itemsToSave.find(it => it.part_no === st.invItem.part_no)?.id || null,
-        operation_id: sale.id,
-        created_by: user.name,
-        created_by_role: user.role,
-        notes: `Local sale deduction for ${invoiceNo}`,
-        created_at: nowIso,
-      });
-    }
-    cache[b].sales.unshift(sale);
-    saleItemsList.push(...itemsToSave);
-    cache.customer_ledger.unshift(billLedgerEntry);
-    if (payLedgerEntry) cache.customer_ledger.unshift(payLedgerEntry);
-
-    localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(inventory));
-    localStorage.setItem(`sparezy_schema_${b}_sales`, JSON.stringify(cache[b].sales));
-    localStorage.setItem(`sparezy_schema_${b}_sale_items`, JSON.stringify(saleItemsList));
-    localStorage.setItem(KEY_LEDGER, JSON.stringify(cache.customer_ledger));
-
+    
     db.logTransaction(user.id, user.name, 'Create Sale', 'Sales', `Created invoice ${invoiceNo} for ${customerName} (₹${totalAmount.toFixed(2)}, Mode: ${paymentType})`, null, sale);
     lastBrandFetchTime[b] = 0;
     db.notify();
@@ -3370,122 +3142,68 @@ export const db = {
       throw new Error(`Sale ID ${saleId} not found.`);
     }
     const sale = sales[saleIdx];
-    const saleItems = cache[b].sale_items.filter(item => item.sale_id === saleId);
-    const inventory = cache[b].inventory;
-    const nowIso = new Date().toISOString();
 
+    // Find all sale items for this sale
+    const saleItems = cache[b].sale_items.filter(item => item.sale_id === saleId);
+
+    // Verify inventory items exist and update quantities
+    const inventory = cache[b].inventory;
+    
+    // Perform safety check first
     for (const item of saleItems) {
-      const invItem = inventory.find(inv => inv.part_no.trim().toLowerCase() === item.part_no.trim().toLowerCase());
+      const invItem = inventory.find(inv => inv.part_no === item.part_no);
       if (!invItem) {
         throw new Error(`Part number ${item.part_no} from sale not found in inventory. Cannot undo.`);
       }
     }
 
-    if (isSupabaseConfigured && supabase) {
-      let usedAtomicRpc = false;
-      const { error: rpcErr } = await supabase.rpc('undo_sale_atomic', {
-        p_brand: b,
-        p_sale_id: saleId,
-        p_user_id: user.id,
-        p_user_name: user.name,
-      });
-
-      if (!rpcErr) {
-        usedAtomicRpc = true;
-      } else {
-        const msg = (rpcErr.message || '').toLowerCase();
-        const isMissing =
-          rpcErr.code === 'PGRST202' ||
-          rpcErr.code === '42883' ||
-          msg.includes('could not find the function') ||
-          msg.includes('does not exist');
-        if (!isMissing) {
-          throw new Error(`Failed to undo sale: ${rpcErr.message}`);
-        }
-      }
-
-      if (!usedAtomicRpc) {
-        const appliedRollbacks: { invItem: InventoryItem; prevQty: number; prevUpdated: string }[] = [];
-        try {
-          for (const item of saleItems) {
-            const invItem = inventory.find(inv => inv.part_no.trim().toLowerCase() === item.part_no.trim().toLowerCase())!;
-            const restoreQty = Math.max(0, item.quantity - (item.returned_quantity || 0));
-            const prevQty = invItem.quantity;
-            const prevUpdated = invItem.updated_at;
-            if (restoreQty > 0) {
-              const { error: invErr } = await supabase.schema(b).from('inventory').update({
-                quantity: prevQty + restoreQty,
-                is_active: true,
-                archived_at: null,
-                updated_at: nowIso,
-              }).eq('id', invItem.id);
-              if (invErr) {
-                throw new Error(`Failed to restore inventory stock: ${invErr.message}`);
-              }
-              appliedRollbacks.push({ invItem, prevQty, prevUpdated });
-            }
-          }
-
-          await supabase.schema(b).from('returns').delete().eq('sale_id', saleId);
-
-          const { error: sItemsErr } = await supabase.schema(b).from('sale_items').delete().eq('sale_id', saleId);
-          if (sItemsErr) {
-            throw new Error(`Failed to delete sale items: ${sItemsErr.message}`);
-          }
-
-          const { error: saleErr } = await supabase.schema(b).from('sales').delete().eq('id', saleId);
-          if (saleErr) {
-            throw new Error(`Failed to delete sale invoice: ${saleErr.message}`);
-          }
-        } catch (err) {
-          for (const rb of appliedRollbacks) {
-            await supabase.schema(b).from('inventory').update({
-              quantity: rb.prevQty,
-              updated_at: rb.prevUpdated,
-            }).eq('id', rb.invItem.id);
-          }
-          throw err;
-        }
-
-        db.logTransaction(
-          user.id,
-          user.name,
-          'Undo Sale',
-          'Sales',
-          `Undid sale invoice ${sale.invoice_no || saleId} for ${sale.customer_name}. Restored ${saleItems.reduce((acc, curr) => acc + Math.max(0, curr.quantity - (curr.returned_quantity || 0)), 0)} units to inventory.`,
-          sale,
-          null
-        );
-      }
-    }
-
+    // Now restore inventory quantities
     for (const item of saleItems) {
-      const invItem = inventory.find(inv => inv.part_no.trim().toLowerCase() === item.part_no.trim().toLowerCase());
-      if (invItem) {
-        invItem.quantity += Math.max(0, item.quantity - (item.returned_quantity || 0));
-        invItem.is_active = true;
-        invItem.archived_at = null;
-        invItem.updated_at = nowIso;
+      const invItem = inventory.find(inv => inv.part_no === item.part_no)!;
+      invItem.quantity += item.quantity;
+      invItem.updated_at = new Date().toISOString();
+
+      if (isSupabaseConfigured && supabase) {
+        const { error: invErr } = await supabase.schema(b).from('inventory').update({
+          quantity: invItem.quantity,
+          updated_at: invItem.updated_at
+        }).eq('id', invItem.id);
+        if (invErr) {
+          throw new Error(`Failed to update inventory stock in database: ${invErr.message}`);
+        }
       }
     }
-    cache[b].returns = cache[b].returns.filter(r => r.sale_id !== saleId);
+
+    // Delete Sale Items and Sale from tables/cache
     cache[b].sale_items = cache[b].sale_items.filter(item => item.sale_id !== saleId);
     cache[b].sales = cache[b].sales.filter(s => s.id !== saleId);
 
-    if (!isSupabaseConfigured) {
+    if (isSupabaseConfigured && supabase) {
+      // First delete sale_items due to foreign keys if they exist
+      const { error: sItemsErr } = await supabase.schema(b).from('sale_items').delete().eq('sale_id', saleId);
+      if (sItemsErr) {
+        console.error("❌ Error deleting sale items from database:", sItemsErr);
+      }
+
+      const { error: saleErr } = await supabase.schema(b).from('sales').delete().eq('id', saleId);
+      if (saleErr) {
+        throw new Error(`Failed to delete sale invoice from database: ${saleErr.message}`);
+      }
+    } else {
       localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(inventory));
       localStorage.setItem(`sparezy_schema_${b}_sales`, JSON.stringify(cache[b].sales));
       localStorage.setItem(`sparezy_schema_${b}_sale_items`, JSON.stringify(cache[b].sale_items));
-      db.logTransaction(
-        user.id,
-        user.name,
-        'Undo Sale',
-        'Sales',
-        `Undid sale invoice ${sale.invoice_no || saleId} for ${sale.customer_name}.`,
-        sale,
-        null
-      );
     }
+
+    db.logTransaction(
+      user.id,
+      user.name,
+      'Undo Sale',
+      'Sales',
+      `Undid sale invoice ${saleId} for ${sale.customer_name}. Returned ${saleItems.length} items (total parts quantity: ${saleItems.reduce((acc, curr) => acc + curr.quantity, 0)}) to inventory.`,
+      sale,
+      null
+    );
 
     db.notify();
   },
@@ -3505,7 +3223,7 @@ export const db = {
     db.notify();
   },
 
-  processReturn: async (
+  processReturn: (
     brand: Brand, 
     saleId: string, 
     saleItemId: string, 
@@ -3514,7 +3232,7 @@ export const db = {
     user: User,
     paymentTreatment: 'Refund Paid (Cash/UPI)' | 'Kept in Customer Ledger (Credit)' = 'Refund Paid (Cash/UPI)',
     notes: string = ''
-  ): Promise<ReturnRecord> => {
+  ) => {
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
     const saleItems = cache[b].sale_items;
     const sales = cache[b].sales;
@@ -3528,13 +3246,60 @@ export const db = {
     if (!sale) throw new Error("Parent sale not found");
     
     const maxReturnable = sItem.quantity - sItem.returned_quantity;
-    if (returnedQty <= 0 || returnedQty > maxReturnable) {
+    if (returnedQty > maxReturnable) {
       throw new Error(`Cannot return ${returnedQty}. Maximum returnable left is ${maxReturnable}`);
     }
+    
+    sItem.returned_quantity += returnedQty;
+    if (isSupabaseConfigured && supabase) {
+      supabase.schema(b).from('sale_items').update({ returned_quantity: sItem.returned_quantity }).eq('id', sItem.id).then();
+    }
+    
+    const invElement = inventory.find(i => i.part_no === sItem.part_no);
+    if (invElement) {
+      invElement.quantity += returnedQty;
+      if (!invElement.is_active) {
+        invElement.is_active = true;
+        invElement.archived_at = null;
+      }
+      invElement.updated_at = new Date().toISOString();
+      if (isSupabaseConfigured && supabase) {
+        supabase.schema(b).from('inventory').update({
+          quantity: invElement.quantity,
+          is_active: invElement.is_active,
+          archived_at: invElement.archived_at,
+          updated_at: invElement.updated_at
+        }).eq('id', invElement.id).then();
+      }
+    }
+    
+    const oldSale = { ...sale };
+    sale.has_return = true;
+    sale.returned_items_count = (sale.returned_items_count || 0) + returnedQty;
 
-    const nowIso = new Date().toISOString();
-    const invElement = inventory.find(i => i.part_no.trim().toLowerCase() === sItem.part_no.trim().toLowerCase());
+    if (sale.pending_amount > 0) {
+      if (sale.pending_amount >= refundAmount) {
+        sale.pending_amount -= refundAmount;
+      } else {
+        const leftRefund = refundAmount - sale.pending_amount;
+        sale.pending_amount = 0;
+        sale.paid_amount = Math.max(0, sale.paid_amount - leftRefund);
+      }
+    } else {
+      sale.paid_amount = Math.max(0, sale.paid_amount - refundAmount);
+    }
+    sale.total_amount = Math.max(0, sale.total_amount - refundAmount);
 
+    if (isSupabaseConfigured && supabase) {
+      supabase.schema(b).from('sales').update({
+        pending_amount: sale.pending_amount,
+        paid_amount: sale.paid_amount,
+        total_amount: sale.total_amount,
+        has_return: true,
+        returned_items_count: sale.returned_items_count
+      }).eq('id', sale.id).then();
+    }
+    
     const returnRec: ReturnRecord = {
       id: uuid(),
       sale_id: saleId,
@@ -3547,29 +3312,24 @@ export const db = {
       unit_price: sItem.mrp,
       refund_amount: refundAmount,
       payment_treatment: paymentTreatment,
-      return_date: nowIso,
+      return_date: new Date().toISOString(),
       notes: notes || undefined,
       created_by: user.name,
-      created_at: nowIso
+      created_at: new Date().toISOString()
     };
-
-    const nextReturnedQty = sItem.returned_quantity + returnedQty;
-    const nextSaleRetCount = (sale.returned_items_count || 0) + returnedQty;
-    let nextPending = sale.pending_amount;
-    let nextPaid = sale.paid_amount;
-    if (nextPending > 0) {
-      if (nextPending >= refundAmount) {
-        nextPending -= refundAmount;
-      } else {
-        const leftRefund = refundAmount - nextPending;
-        nextPending = 0;
-        nextPaid = Math.max(0, nextPaid - leftRefund);
-      }
+    
+    returns.unshift(returnRec);
+    
+    if (isSupabaseConfigured && supabase) {
+      supabase.schema(b).from('returns').insert(returnRec).then();
     } else {
-      nextPaid = Math.max(0, nextPaid - refundAmount);
+      localStorage.setItem(`sparezy_schema_${b}_sale_items`, JSON.stringify(saleItems));
+      localStorage.setItem(`sparezy_schema_${b}_sales`, JSON.stringify(sales));
+      localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(inventory));
+      localStorage.setItem(`sparezy_schema_${b}_returns`, JSON.stringify(returns));
     }
-    const nextTotal = Math.max(0, sale.total_amount - refundAmount);
 
+    // Record return credit in Customer Khatabook Ledger
     const ledgerEntry: CustomerLedgerEntry = {
       id: uuid(),
       customer_id: sale.customer_id,
@@ -3584,106 +3344,18 @@ export const db = {
       payment_mode: paymentTreatment === 'Refund Paid (Cash/UPI)' ? 'Cash/UPI Refund' : 'Ledger Credit',
       notes: `Returned ${returnedQty}x ${sItem.part_no} (${paymentTreatment}). ${notes ? 'Note: ' + notes : ''}`.trim(),
       created_by: user.name,
-      created_at: nowIso
+      created_at: new Date().toISOString()
     };
-
-    let confirmedReturn = returnRec;
-
-    if (isSupabaseConfigured && supabase) {
-      let usedAtomicRpc = false;
-      const { data: rpcData, error: rpcErr } = await supabase.rpc('process_return_atomic', {
-        p_brand: b,
-        p_sale_id: saleId,
-        p_sale_item_id: saleItemId,
-        p_returned_qty: returnedQty,
-        p_refund_amount: refundAmount,
-        p_payment_treatment: paymentTreatment,
-        p_notes: notes || null,
-        p_user_id: user.id,
-        p_user_name: user.name,
-      });
-
-      if (!rpcErr && rpcData) {
-        usedAtomicRpc = true;
-        confirmedReturn = scrubRow(rpcData) as ReturnRecord;
-      } else if (rpcErr) {
-        const msg = (rpcErr.message || '').toLowerCase();
-        const isMissing =
-          rpcErr.code === 'PGRST202' ||
-          rpcErr.code === '42883' ||
-          msg.includes('could not find the function') ||
-          msg.includes('does not exist');
-        if (!isMissing) {
-          throw new Error(`Return transaction failed: ${rpcErr.message}`);
-        }
-      }
-
-      if (!usedAtomicRpc) {
-        const { error: siErr } = await supabase.schema(b).from('sale_items')
-          .update({ returned_quantity: nextReturnedQty }).eq('id', sItem.id);
-        if (siErr) throw new Error(`Failed to update returned quantity: ${siErr.message}`);
-
-        if (invElement) {
-          const { error: invErr } = await supabase.schema(b).from('inventory').update({
-            quantity: invElement.quantity + returnedQty,
-            is_active: true,
-            archived_at: null,
-            updated_at: nowIso
-          }).eq('id', invElement.id);
-          if (invErr) {
-            await supabase.schema(b).from('sale_items').update({ returned_quantity: sItem.returned_quantity }).eq('id', sItem.id);
-            throw new Error(`Failed to restock returned part: ${invErr.message}`);
-          }
-        }
-
-        const { error: saleErr } = await supabase.schema(b).from('sales').update({
-          pending_amount: nextPending,
-          paid_amount: nextPaid,
-          total_amount: nextTotal,
-          has_return: true,
-          returned_items_count: nextSaleRetCount
-        }).eq('id', sale.id);
-        if (saleErr) {
-          throw new Error(`Failed to update sale totals for return: ${saleErr.message}`);
-        }
-
-        const { error: retErr } = await supabase.schema(b).from('returns').insert(returnRec);
-        if (retErr) {
-          throw new Error(`Failed to save return record: ${retErr.message}`);
-        }
-
-        await supabase.from('customer_ledger').insert(ledgerEntry);
-        db.logTransaction(user.id, user.name, 'Sale Return', 'Returns', `Processed return for ${sale.invoice_no || saleId}: Returned ${returnedQty}x ${sItem.part_no} (${paymentTreatment}, Refund: ₹${refundAmount})`, { ...sale }, { ...sale, returned_items_count: nextSaleRetCount });
-      }
-    }
-
-    sItem.returned_quantity = nextReturnedQty;
-    if (invElement) {
-      invElement.quantity += returnedQty;
-      invElement.is_active = true;
-      invElement.archived_at = null;
-      invElement.updated_at = nowIso;
-    }
-    sale.has_return = true;
-    sale.returned_items_count = nextSaleRetCount;
-    sale.pending_amount = nextPending;
-    sale.paid_amount = nextPaid;
-    sale.total_amount = nextTotal;
-
-    returns.unshift(confirmedReturn);
     cache.customer_ledger.unshift(ledgerEntry);
-
-    if (!isSupabaseConfigured) {
-      localStorage.setItem(`sparezy_schema_${b}_sale_items`, JSON.stringify(saleItems));
-      localStorage.setItem(`sparezy_schema_${b}_sales`, JSON.stringify(sales));
-      localStorage.setItem(`sparezy_schema_${b}_inventory`, JSON.stringify(inventory));
-      localStorage.setItem(`sparezy_schema_${b}_returns`, JSON.stringify(returns));
+    if (isSupabaseConfigured && supabase) {
+      supabase.from('customer_ledger').insert(ledgerEntry).then();
+    } else {
       localStorage.setItem(KEY_LEDGER, JSON.stringify(cache.customer_ledger));
-      db.logTransaction(user.id, user.name, 'Sale Return', 'Returns', `Processed return for ${sale.invoice_no || saleId}: Returned ${returnedQty}x ${sItem.part_no} (${paymentTreatment}, Refund: ₹${refundAmount})`, sale, sale);
     }
-
+    
+    db.logTransaction(user.id, user.name, 'Sale Return', 'Returns', `Processed return for ${sale.invoice_no || saleId}: Returned ${returnedQty}x ${sItem.part_no} (${paymentTreatment}, Refund: ₹${refundAmount})`, oldSale, sale);
     db.notify();
-    return confirmedReturn;
+    return returnRec;
   },
 
   // Purchases - automatically sorted by bill date (invoice_date) descending
@@ -4952,38 +4624,28 @@ export const db = {
     }
   },
 
-  // Egress optimization helpers (paginated full history, never capped at 1000 rows)
+  // Egress optimization helpers
   loadAllHistory: async (brand: Brand): Promise<void> => {
     if (!isSupabaseConfigured || !supabase) return;
     const b = brand.toLowerCase() as 'hyundai' | 'mahindra';
-    console.log(`[Egress Optimizer] Loading complete paginated historical archive for ${brand}...`);
-    const [salesRes, saleItemsRes, purchasesRes, purchaseItemsRes, returnsRes, bulkRes, mrpRes, logsRes] = await Promise.all([
-      fetchAllPaginatedFromSupabase<Sale>(supabase, b, 'sales', 'created_at', false),
-      fetchAllPaginatedFromSupabase<SaleItem>(supabase, b, 'sale_items', 'created_at', false),
-      fetchAllPaginatedFromSupabase<Purchase>(supabase, b, 'purchases', 'created_at', false),
-      fetchAllPaginatedFromSupabase<PurchaseItem>(supabase, b, 'purchase_items', 'created_at', false),
-      fetchAllPaginatedFromSupabase<ReturnRecord>(supabase, b, 'returns', 'return_date', false),
-      fetchAllPaginatedFromSupabase<BulkUpdateHistory>(supabase, b, 'bulk_update_history', 'created_at', false),
-      fetchAllPaginatedFromSupabase<MRPHistory>(supabase, b, 'mrp_history', 'changed_at', false),
-      fetchAllPaginatedFromSupabase<TransactionLog>(supabase, 'public', 'transaction_logs', 'created_at', false),
+    console.log(`[Egress Optimizer] Loading complete historical archive for ${brand}...`);
+    const [salesRes, saleItemsRes, purchasesRes, purchaseItemsRes, returnsRes] = await Promise.all([
+      supabase.schema(b).from('sales').select('*').order('created_at', { ascending: false }),
+      supabase.schema(b).from('sale_items').select('*'),
+      supabase.schema(b).from('purchases').select('*').order('created_at', { ascending: false }),
+      supabase.schema(b).from('purchase_items').select('*'),
+      supabase.schema(b).from('returns').select('*').order('return_date', { ascending: false })
     ]);
-    if (!salesRes.error) cache[b].sales = salesRes.rows;
-    if (!saleItemsRes.error) cache[b].sale_items = saleItemsRes.rows;
-    if (!purchasesRes.error) cache[b].purchases = purchasesRes.rows;
-    if (!purchaseItemsRes.error) cache[b].purchase_items = purchaseItemsRes.rows;
-    if (!returnsRes.error) cache[b].returns = returnsRes.rows;
-    if (!bulkRes.error) cache[b].bulk_update_history = bulkRes.rows;
-    if (!mrpRes.error) cache[b].mrp_history = mrpRes.rows;
-    if (!logsRes.error && logsRes.rows.length > 0) cache.transaction_logs = logsRes.rows;
-
+    if (salesRes.data) cache[b].sales = salesRes.data.map(scrubRow);
+    if (saleItemsRes.data) cache[b].sale_items = saleItemsRes.data.map(scrubRow);
+    if (purchasesRes.data) cache[b].purchases = purchasesRes.data.map(scrubRow);
+    if (purchaseItemsRes.data) cache[b].purchase_items = purchaseItemsRes.data.map(scrubRow);
+    if (returnsRes.data) cache[b].returns = returnsRes.data.map(scrubRow);
     idbStore.set('cache_partitions', `${b}_sales`, cache[b].sales);
     idbStore.set('cache_partitions', `${b}_sale_items`, cache[b].sale_items);
     idbStore.set('cache_partitions', `${b}_purchases`, cache[b].purchases);
     idbStore.set('cache_partitions', `${b}_purchase_items`, cache[b].purchase_items);
     idbStore.set('cache_partitions', `${b}_returns`, cache[b].returns);
-    idbStore.set('cache_partitions', `${b}_bulk`, cache[b].bulk_update_history);
-    idbStore.set('cache_partitions', `${b}_mrp`, cache[b].mrp_history);
-    idbStore.set('cache_partitions', 'public_logs', cache.transaction_logs);
     db.notify();
   },
 
@@ -5002,290 +4664,6 @@ export const db = {
     } catch (e) {
       console.warn("Failed to preload all brand datasets:", e);
     }
-  },
-
-  // =========================================================================
-  // OWNER-ONLY STOCK RECONCILIATION, BACKUP & HISTORICAL RECOVERY ENGINE
-  // =========================================================================
-  buildLocalReconciliationDataset: (): FullReconciliationDataset => ({
-    source: 'local',
-    users: [...cache.users],
-    customers: [...cache.customers],
-    customer_ledger: [...cache.customer_ledger],
-    order_requests: [...cache.order_requests],
-    staff_attendance: [...cache.staff_attendance],
-    estimates: [...cache.estimates],
-    transaction_logs: [...cache.transaction_logs],
-    reconciliation_runs: [...cache.reconciliation_runs],
-    reconciliation_entries: [...cache.reconciliation_entries],
-    hasReconciliationTables: true,
-    hyundai: {
-      brand: 'Hyundai',
-      inventory: [...cache.hyundai.inventory],
-      sales: [...cache.hyundai.sales],
-      sale_items: [...cache.hyundai.sale_items],
-      returns: [...cache.hyundai.returns],
-      purchases: [...cache.hyundai.purchases],
-      purchase_items: [...cache.hyundai.purchase_items],
-      bulk_update_history: [...cache.hyundai.bulk_update_history],
-      mrp_history: [...cache.hyundai.mrp_history],
-      inventory_movements: [...cache.hyundai.inventory_movements],
-      hasInventoryMovementsTable: true,
-    },
-    mahindra: {
-      brand: 'Mahindra',
-      inventory: [...cache.mahindra.inventory],
-      sales: [...cache.mahindra.sales],
-      sale_items: [...cache.mahindra.sale_items],
-      returns: [...cache.mahindra.returns],
-      purchases: [...cache.mahindra.purchases],
-      purchase_items: [...cache.mahindra.purchase_items],
-      bulk_update_history: [...cache.mahindra.bulk_update_history],
-      mrp_history: [...cache.mahindra.mrp_history],
-      inventory_movements: [...cache.mahindra.inventory_movements],
-      hasInventoryMovementsTable: true,
-    },
-  }),
-
-  exportFullDatabaseBackup: async (operator: User): Promise<DatabaseBackupSnapshot> => {
-    if (String(operator.role || '').trim().toLowerCase() !== 'owner') {
-      throw new Error('Only Owners can export a complete pre-recovery database backup.');
-    }
-    const dataset = await fetchFullReconciliationDataset(
-      isSupabaseConfigured && supabase ? supabase : null,
-      () => db.buildLocalReconciliationDataset()
-    );
-    return buildDatabaseBackupSnapshot(dataset, operator);
-  },
-
-  scanHistoricalStockReconciliation: async (
-    brand: Brand,
-    operator: User
-  ): Promise<{ dataset: FullReconciliationDataset; report: ReconciliationScanReport }> => {
-    if (String(operator.role || '').trim().toLowerCase() !== 'owner') {
-      throw new Error('Only Owners can access historical stock reconciliation.');
-    }
-    const dataset = await fetchFullReconciliationDataset(
-      isSupabaseConfigured && supabase ? supabase : null,
-      () => db.buildLocalReconciliationDataset()
-    );
-    cache.reconciliation_runs = dataset.reconciliation_runs;
-    cache.reconciliation_entries = dataset.reconciliation_entries;
-    const report = analyzeHistoricalSalesIntegrity(dataset, brand);
-    return { dataset, report };
-  },
-
-  applyHistoricalStockReconciliation: async (params: {
-    report: ReconciliationScanReport;
-    selectedItemKeys: Set<string>;
-    operator: User;
-    allowApply: boolean;
-    backupConfirmed: boolean;
-    onProgress?: (processed: number, total: number) => void;
-  }): Promise<RecoveryExecutionResult> => {
-    const { report, operator } = params;
-    if (String(operator.role || '').trim().toLowerCase() !== 'owner') {
-      throw new Error('Access denied: Only Owners can apply historical stock recovery.');
-    }
-
-    const b = report.brand.toLowerCase() as 'hyundai' | 'mahindra';
-    const client = isSupabaseConfigured && supabase ? supabase : null;
-
-    const adapter: RecoveryStorageAdapter = client
-      ? {
-          hasBatchRpc: true,
-          saveRun: async (run) => {
-            try {
-              await client.from('stock_reconciliation_runs').upsert({
-                id: run.id,
-                brand: run.brand,
-                mode: run.mode,
-                operator_id: run.operator_id,
-                operator_name: run.operator_name,
-                operator_role: run.operator_role,
-                backup_confirmed: run.backup_confirmed,
-                total_invoices_scanned: run.total_invoices_scanned,
-                missing_sale_items_count: run.missing_sale_items_count,
-                already_deducted_count: run.already_deducted_count,
-                missing_deductions_count: run.missing_deductions_count,
-                partial_deductions_count: run.partial_deductions_count,
-                unverified_count: run.unverified_count,
-                recovered_invoices_count: run.recovered_invoices_count,
-                total_units_recovered: run.total_units_recovered,
-                status: run.status,
-                summary_notes: run.summary_notes,
-                created_at: run.created_at,
-                completed_at: run.completed_at,
-              });
-            } catch (e) {
-              console.warn('Could not persist stock_reconciliation_runs row:', e);
-            }
-          },
-          applyBatchRpc: async (run, chunk) => {
-            const { data, error } = await client.rpc('apply_stock_reconciliation_batch', {
-              p_run_id: run.id,
-              p_brand: b,
-              p_operator_id: operator.id,
-              p_operator_name: operator.name,
-              p_entries: chunk,
-            });
-            if (error) {
-              const msg = (error.message || '').toLowerCase();
-              const missingRpc =
-                error.code === 'PGRST202' ||
-                error.code === '42883' ||
-                msg.includes('could not find the function') ||
-                msg.includes('does not exist');
-              if (missingRpc) {
-                throw new Error(
-                  'Database recovery RPC (apply_stock_reconciliation_batch) is not deployed yet. Please run supabase_stock_integrity_and_reconciliation.sql in Supabase SQL Editor before applying production recovery.'
-                );
-              }
-              throw new Error(error.message);
-            }
-            return {
-              appliedCount: Number(data?.applied_count) || 0,
-              skippedDuplicateCount: Number(data?.skipped_duplicate_count) || 0,
-              skippedInsufficientStockCount: Number(data?.skipped_insufficient_stock_count) || 0,
-              results: Array.isArray(data?.results) ? data.results : [],
-            };
-          },
-        }
-      : {
-          hasBatchRpc: false,
-          saveRun: async (run) => {
-            const idx = cache.reconciliation_runs.findIndex(r => r.id === run.id);
-            if (idx >= 0) cache.reconciliation_runs[idx] = { ...run };
-            else cache.reconciliation_runs.unshift({ ...run });
-          },
-          applySingleFallback: async (run, item) => {
-            const alreadyApplied = cache.reconciliation_entries.some(
-              e =>
-                e.brand === report.brand &&
-                e.sale_id === item.sale_id &&
-                e.sale_item_id === item.sale_item_id &&
-                e.status === 'applied' &&
-                (e.action_type === item.action_type || (item.adjustment_qty > 0 && e.adjustment_qty > 0))
-            );
-            if (alreadyApplied) {
-              return { status: 'skipped_already_recovered', adjustment_qty: 0 };
-            }
-            if ((item.action_type === 'RECOVER_ITEMS' || item.action_type === 'RECOVER_AND_DEDUCT') && item.sale_item) {
-              const existsInItems = cache[b].sale_items.some(si => si.id === item.sale_item_id);
-              if (!existsInItems) {
-                cache[b].sale_items.push({ ...item.sale_item });
-              }
-            }
-            if ((item.action_type === 'DEDUCT_STOCK' || item.action_type === 'RECOVER_AND_DEDUCT') && item.adjustment_qty > 0) {
-              const invItem = cache[b].inventory.find(i => i.part_no.trim().toLowerCase() === item.part_no.trim().toLowerCase());
-              if (!invItem || invItem.quantity < item.adjustment_qty) {
-                return { status: 'skipped_insufficient_stock', adjustment_qty: 0 };
-              }
-              const before = invItem.quantity;
-              invItem.quantity -= item.adjustment_qty;
-              invItem.updated_at = new Date().toISOString();
-              cache[b].inventory_movements.unshift({
-                id: uuid(),
-                brand: report.brand,
-                part_id: invItem.id,
-                part_no: invItem.part_no,
-                part_name: invItem.part_name,
-                movement_type: 'historical_recovery',
-                quantity_change: -item.adjustment_qty,
-                quantity_before: before,
-                quantity_after: invItem.quantity,
-                reference_type: 'reconciliation',
-                reference_id: item.sale_id,
-                reference_item_id: item.sale_item_id,
-                operation_id: run.id,
-                created_by: operator.name,
-                created_by_role: operator.role,
-                notes: item.notes,
-                created_at: new Date().toISOString(),
-              });
-            }
-            const entry: StockReconciliationEntry = {
-              id: uuid(),
-              run_id: run.id,
-              brand: report.brand,
-              sale_id: item.sale_id,
-              sale_item_id: item.sale_item_id,
-              invoice_no: item.invoice_no,
-              part_id: item.part_id || null,
-              part_no: item.part_no,
-              part_name: item.part_name,
-              adjustment_qty: item.adjustment_qty,
-              action_type: item.action_type,
-              status: 'applied',
-              operator_id: operator.id,
-              operator_name: operator.name,
-              notes: item.notes,
-              created_at: new Date().toISOString(),
-            };
-            cache.reconciliation_entries.unshift(entry);
-            return { status: 'applied', adjustment_qty: item.adjustment_qty };
-          },
-        };
-
-    const result = await executeApprovedRecovery({
-      ...params,
-      adapter,
-    });
-
-    if (client) {
-      await db.loadAllHistory(report.brand);
-      await db.loadBrandData(report.brand, true);
-    } else {
-      db.notify();
-    }
-
-    db.logTransaction(
-      operator.id,
-      operator.name,
-      'Stock Reconciliation Recovery',
-      'Settings',
-      `Applied Owner-approved ${report.brand} recovery: ${result.appliedCount} item entries applied (${result.run.total_units_recovered} units deducted), ${result.skippedDuplicateCount} duplicates skipped, ${result.skippedInsufficientStockCount} insufficient-stock skipped.`,
-      null,
-      result.run
-    );
-
-    return result;
-  },
-
-  getStockReconciliationRuns: async (brand?: Brand): Promise<StockReconciliationRun[]> => {
-    if (isSupabaseConfigured && supabase) {
-      const res = await fetchAllPaginatedFromSupabase<StockReconciliationRun>(
-        supabase,
-        'public',
-        'stock_reconciliation_runs',
-        'created_at',
-        false
-      );
-      if (!res.missingTable && !res.error) {
-        cache.reconciliation_runs = res.rows;
-      }
-    }
-    return brand
-      ? cache.reconciliation_runs.filter(r => r.brand === brand)
-      : cache.reconciliation_runs;
-  },
-
-  getStockReconciliationEntries: async (runId?: string): Promise<StockReconciliationEntry[]> => {
-    if (isSupabaseConfigured && supabase) {
-      const res = await fetchAllPaginatedFromSupabase<StockReconciliationEntry>(
-        supabase,
-        'public',
-        'stock_reconciliation_entries',
-        'created_at',
-        false
-      );
-      if (!res.missingTable && !res.error) {
-        cache.reconciliation_entries = res.rows;
-      }
-    }
-    return runId
-      ? cache.reconciliation_entries.filter(e => e.run_id === runId)
-      : cache.reconciliation_entries;
   }
 };
 

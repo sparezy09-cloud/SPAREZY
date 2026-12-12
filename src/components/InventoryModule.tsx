@@ -36,7 +36,7 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
   const [editingItem, setEditingItem] = useState<InventoryItem | null>(null);
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
-  const [exportSource, setExportSource] = useState<'filtered' | 'selected' | 'page' | 'full' | 'full_archived'>('filtered');
+  const [exportSource, setExportSource] = useState<'filtered' | 'selected' | 'page' | 'full' | 'full_archived' | 'recently_updated'>('filtered');
   const [exportFormat, setExportFormat] = useState<'xlsx' | 'csv'>('xlsx');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isInlineEditMode, setIsInlineEditMode] = useState(false);
@@ -783,6 +783,18 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
       sourceData = db.getInventory(brand, false); // Active only
     } else if (exportSource === 'full_archived') {
       sourceData = db.getInventory(brand, true); // Active + Archived
+    } else if (exportSource === 'recently_updated') {
+      const allItems = db.getInventory(brand, true);
+      const mrpHistory = db.getMRPHistory(brand);
+      const recentMrpParts = new Set(mrpHistory.slice(0, 500).map(m => m.part_no.toUpperCase()));
+      const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+      sourceData = allItems.filter(item => 
+        (item.updated_at && item.updated_at >= sevenDaysAgo) || 
+        recentMrpParts.has(item.part_no.toUpperCase())
+      );
+      if (sourceData.length === 0) {
+        sourceData = db.getInventory(brand, false);
+      }
     }
 
     if (sourceData.length === 0) {
@@ -2214,6 +2226,25 @@ export default function InventoryModule({ brand, user, readOnly = false }: Inven
                     <div>
                       <div className="font-bold text-slate-900">Full Inventory (Active + Archived)</div>
                       <div className="text-[11px] text-slate-400 font-normal">Downloads complete brand record entries including hidden/archived parts.</div>
+                    </div>
+                  </label>
+
+                  {/* Option: Recently Updated Parts */}
+                  <label className="flex items-start p-3 border border-slate-100 hover:border-slate-300 rounded-xl cursor-pointer transition bg-slate-50/55 hover:bg-slate-50">
+                    <input
+                      type="radio"
+                      name="exportSource"
+                      value="recently_updated"
+                      checked={exportSource === 'recently_updated'}
+                      onChange={() => setExportSource('recently_updated')}
+                      className="mt-0.5 text-indigo-600 focus:ring-0 mr-3 h-4 w-4 cursor-pointer"
+                    />
+                    <div>
+                      <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                        <span>Recently Updated Parts</span>
+                        <span className="text-[9px] bg-emerald-50 text-emerald-700 font-bold px-1.5 py-0.2 rounded border border-emerald-200">Updated Data</span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 font-normal">Downloads parts whose stock or MRP price was updated in recent bulk batches or price changes.</div>
                     </div>
                   </label>
 
